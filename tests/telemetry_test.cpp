@@ -82,6 +82,12 @@ static void singleTests() {
   c.lat=c.lon=0;assert(m.build(c,time));assert(location(m.data[1]).HorizAccuracy==ODID_HOR_ACC_UNKNOWN);
   std::puts("PASS single: eight requested telemetry fields encoded over BLE and Wi-Fi, stationary zeroes, boundary values");
 }
+static double haversineM(double lat1, double lon1, double lat2, double lon2) {
+  constexpr double kRad = 3.14159265358979323846 / 180.0;
+  double dLat = (lat2 - lat1) * kRad, dLon = (lon2 - lon1) * kRad;
+  double a = sin(dLat / 2) * sin(dLat / 2) + cos(lat1 * kRad) * cos(lat2 * kRad) * sin(dLon / 2) * sin(dLon / 2);
+  return 6378137.0 * 2.0 * atan2(sqrt(a), sqrt(fmax(0.0, 1.0 - a)));
+}
 static void fleetTests() {
   lab::BroadcastClock clock;assert(clock.sync(1793728799900ULL,0));
   unsigned packets=0;
@@ -91,13 +97,14 @@ static void fleetTests() {
       std::set<std::string> ids;
       for(uint16_t i=0;i<count;++i){
         lab::SimDevice d;assert(lab::simulatedDevice(c,i,elapsed,d));assert(ids.insert(d.flight.uasId).second);
+        const auto expectStatus=(d.flight.height==0 && d.verticalSpeed==0)?ODID_STATUS_GROUND:ODID_STATUS_AIRBORNE;
         for(bool takeoff:{false,true}){
           lab::SimMessages m;assert(m.build(d,takeoff,clock.at(elapsed)));
           uint8_t ble[lab::SimMessages::AdSize],wifi[lab::SimMessages::IeSize];m.ble(ble,5);m.wifi(wifi,6);
           for(const uint8_t *pack:{ble+6,wifi+7}){
             ODID_UAS_Data decoded;odid_initUasData(&decoded);assert(decodeMessagePack(&decoded,reinterpret_cast<const ODID_MessagePack_encoded *>(pack))==ODID_SUCCESS);
             assert(decoded.LocationValid && decoded.SystemValid && decoded.SelfIDValid);
-            const auto &p=decoded.Location;accuracy(p);assert(p.Status==ODID_STATUS_AIRBORNE);
+            const auto &p=decoded.Location;accuracy(p);assert(p.Status==expectStatus);
             near(p.Height,d.flight.altitude-d.takeoffAltitude,0.251);near(p.AltitudeGeo,d.flight.altitude,0.251);
             near(p.SpeedHorizontal,d.speed,0.126);near(p.SpeedVertical,d.verticalSpeed,0.251);
             double angle=fabs(p.Direction-d.heading);assert(fmin(angle,360-angle)<=0.501);
@@ -111,6 +118,46 @@ static void fleetTests() {
       }
     }
   }
-  std::printf("PASS fleet: %u decoded BLE/Wi-Fi packets, 1/100 devices, poles/dateline, takeoff/operator, continuous motion\n",packets);
+  std::printf("PASS fleet: %u decoded BLE/Wi-Fi packets, 1/100 devices, poles/dateline, takeoff/operator, ground/airborne status\n",packets);
 }
-int main(){timeTests();configTests();singleTests();fleetTests();}
+static void realismTests() {
+  lab::SimConfig c;c.count=100;c.duration=120;c.centerLat=31.23;c.centerLon=121.47;c.seed=0x2240CAFEu;
+  double minOpDist=1e9, maxOpDist=0;
+  int seenPhase[7]{};
+  int groundAt5=0, airborneAt5=0, airborneAt16=0;
+  for(uint16_t i=0;i<c.count;++i){
+    lab::SimDevice d0;assert(lab::simulatedDevice(c,i,0,d0));
+    assert(d0.phase==lab::SimPhase::Ground && d0.flight.height==0 && d0.speed==0 && d0.verticalSpeed==0);
+    near(d0.flight.lat,d0.takeoffLat,1e-9);near(d0.flight.lon,d0.takeoffLon,1e-9);
+    const double opDist=haversineM(d0.flight.opLat,d0.flight.opLon,d0.takeoffLat,d0.takeoffLon);
+    assert(opDist>=1.0 && opDist<=5.0);
+    if(opDist<minOpDist)minOpDist=opDist;
+    if(opDist>maxOpDist)maxOpDist=opDist;
+    lab::SimDevice prev=d0;
+    for(uint32_t sec=1;sec<=c.duration;++sec){
+      lab::SimDevice cur;assert(lab::simulatedDevice(c,i,sec*1000u,cur));
+      seenPhase[int(cur.phase)]++;
+      if(sec==5){ if(cur.phase==lab::SimPhase::Ground)groundAt5++; else airborneAt5++; }
+      if(sec==16 && cur.phase!=lab::SimPhase::Ground)airborneAt16++;
+      assert(cur.flight.height>=0.0f && cur.flight.height<=125.0f);
+      assert(cur.speed>=0.0f && cur.speed<=18.0f);
+      assert(cur.verticalSpeed>=-6.0f && cur.verticalSpeed<=7.0f);
+      if(cur.phase==lab::SimPhase::Hover){ assert(cur.speed==0.0f && cur.verticalSpeed==0.0f && cur.flight.height>=19.9f); }
+      if(cur.phase==lab::SimPhase::Ground || cur.phase==lab::SimPhase::Landed){ assert(cur.flight.height==0.0f && cur.speed==0.0f && cur.verticalSpeed==0.0f); }
+      // Continuous motion check: no teleportation between consecutive 1-second samples.
+      const double stepM=haversineM(prev.flight.lat,prev.flight.lon,cur.flight.lat,cur.flight.lon);
+      assert(stepM<=20.0);
+      assert(fabs(cur.flight.height-prev.flight.height)<=7.5f);
+      // Always strictly inside the 10 km circle.
+      assert(haversineM(c.centerLat,c.centerLon,cur.flight.lat,cur.flight.lon)<=10000.0);
+      prev=cur;
+    }
+  }
+  assert(minOpDist>=1.0 && maxOpDist<=5.0 && (maxOpDist-minOpDist)>=2.0);
+  assert(groundAt5>0 && airborneAt5>0 && airborneAt16==100);
+  for(int p=0;p<7;++p)assert(seenPhase[p]>0);
+  std::printf("PASS realism: op-takeoff=%.2f..%.2fm, staggered@5s=%d/%d, all@16s=%d, phases G=%d TO=%d CR=%d HV=%d RT=%d LD=%d DN=%d\n",
+    minOpDist,maxOpDist,airborneAt5,groundAt5,airborneAt16,
+    seenPhase[0],seenPhase[1],seenPhase[2],seenPhase[3],seenPhase[4],seenPhase[5],seenPhase[6]);
+}
+int main(){timeTests();configTests();singleTests();fleetTests();realismTests();}

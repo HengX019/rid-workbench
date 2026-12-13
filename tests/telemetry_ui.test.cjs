@@ -10,7 +10,7 @@ const profile={horizontalAccuracyM:10,verticalAccuracyM:3,speedAccuracyMps:1,tim
 function fixture(){return {devices:0,packets:0,items:[],monitoring:false,scanning:false,wifiListening:false,bleReports:0,wifiReports:0,dropped:0,
  tx:{enabled:false,timeSynced:false,mode:'single',uasId:'TEST-SAVED',opId:'TEST-OPERATOR',lat:31.23,lon:121.47,alt:70,opLat:31.23,opLon:121.47,opAlt:10,duration:60,height:60,heading:90,speed:12.5,verticalSpeed:0.5,telemetryProfile:profile,simulation:{count:100,seed:1234,wifi:true,ble:true}},
  radio:{wifiQuarterDbm:8,bleDbm:-12,wifiActualDbm:2,bleActualDbm:-12,wifiOptions:[{value:8,dbm:2}],bleOptions:[{value:-12,dbm:-12}],wifiScan:1,bleScan:1,rssiFloor:-127},led:{mode:'off',pin:48}};}
-function roster(){return {count:100,seed:1234,centerLat:31.23,centerLon:121.47,modelIndex:-1,models:['mini5pro'],elapsedMs:0,telemetryProfile:profile,timeSynced:false,items:Array.from({length:100},(_,i)=>({sn:`SIM-${i}`,model:'mini5pro',lat:31.23+i*0.0001,lon:121.47,alt:70,height:60,speed:12.5,verticalSpeed:0.5,heading:90,opLat:31.23,opLon:121.47,opAlt:10,takeoffLat:31.23,takeoffLon:121.47,takeoffAlt:10}))};}
+function roster(){return {count:100,seed:1234,duration:60,centerLat:31.23,centerLon:121.47,modelIndex:-1,models:['mini5pro'],elapsedMs:18000,telemetryProfile:profile,timeSynced:false,items:Array.from({length:100},(_,i)=>({sn:`SIM-${i}`,model:'mini5pro',phase:'cruise',opDistM:3.2,lat:31.23+i*0.0001,lon:121.47,alt:70,height:60,speed:8.5,verticalSpeed:0.5,heading:90,opLat:31.23,opLon:121.47,opAlt:11.5,takeoffLat:31.23002,takeoffLon:121.47002,takeoffAlt:10}))};}
 (async()=>{
  const browser=await chromium.launch({headless:true,...(process.env.RID_CHROME_PATH?{executablePath:process.env.RID_CHROME_PATH}:{})});
  try{
@@ -49,6 +49,9 @@ function roster(){return {count:100,seed:1234,centerLat:31.23,centerLon:121.47,m
    await page.locator('[data-txmode="simulation"]').click();await page.waitForFunction(()=>!document.querySelector('#startSim').disabled);
    await page.locator('.sim-roster summary').click();assert.equal(await page.locator('#simRoster tr').count(),100);
    assert.match(await page.locator('#simRoster tr').first().textContent(),/相对起飞点 60.0 m/);
+   assert.match(await page.locator('#simRoster tr').first().textContent(),/航点巡航/);
+   assert.match(await page.locator('#simRoster tr').first().textContent(),/距飞手 3.2 m/);
+   assert.match(await page.locator('#simPhases').textContent(),/巡航 100/);
    const simBefore=Date.now();await page.locator('#startSim').click();await page.waitForFunction(()=>document.querySelector('#actualTx').textContent==='100 台虚拟设备轮播');
    const sim=requests.findLast(x=>x.path==='/api/simulation/start');assert.equal(sim.body.seed,'1234');assert(Number(sim.body.utcMs)>=simBefore && Number(sim.body.utcMs)<=Date.now());assert.match(await page.locator('#simClock').textContent(),/已校时/);
    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
