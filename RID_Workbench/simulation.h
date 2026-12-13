@@ -6,8 +6,9 @@
 namespace lab {
 constexpr uint16_t SimCount = 100;
 constexpr double SimRadius = 10000.0, SimPi = 3.14159265358979323846, SimEarth = 6378137.0;
+constexpr double SimMaxPilotRange = 10000.0; // Every aircraft stays within +-10 km of its controller.
 // Single slot per active drone per cycle (operator / takeoff alternate across cycles):
-// 100 drones -> ~0.8 s Wi-Fi cycle (~1.25 Hz), ~3.5 s BLE 5 cycle (vs 16 s previously).
+// 100 drones -> ~0.8 s Wi-Fi cycle (~1.25 Hz), ~3.5 s BLE 5 cycle.
 constexpr uint32_t SimWifiSlotMs = 8, SimBleSlotMs = 35;
 // Wire labels fit Self-ID's 23-byte field including the explicit SIM| prefix.
 constexpr const char *SimModels[] = {"mini5pro","air3s","mavic4pro","antigravitya1",
@@ -22,7 +23,12 @@ inline const char *simModelPrefix(const char *model) {
   return nullptr;
 }
 inline bool validSimCount(uint16_t n) { return n==1 || n==10 || n==20 || n==50 || n==100; }
-enum class SimPhase : uint8_t { Ground = 0, Takeoff = 1, Cruise = 2, Hover = 3, Return = 4, Landing = 5, Landed = 6 };
+inline bool validSimRadius(uint32_t r) {
+  return r==500 || r==1000 || r==2000 || r==5000 || r==10000 || r==15000 || r==20000;
+}
+enum class SimPhase : uint8_t {
+  Ground = 0, Takeoff = 1, Cruise = 2, Hover = 3, Return = 4, Landing = 5, Landed = 6, Off = 7
+};
 inline const char *simPhaseName(SimPhase p) {
   switch (p) {
     case SimPhase::Ground:  return "ground";
@@ -32,28 +38,30 @@ inline const char *simPhaseName(SimPhase p) {
     case SimPhase::Return:  return "return";
     case SimPhase::Landing: return "landing";
     case SimPhase::Landed:  return "landed";
+    case SimPhase::Off:     return "off";
   }
   return "ground";
 }
 struct SimConfig {
   uint32_t seed = 1;
   uint16_t duration = 60, count = 100;
+  uint32_t radiusM = 10000;
   double centerLat = 31.2300, centerLon = 121.4700;
   int8_t model = -1; // -1 = balanced, seed-shuffled model labels
   bool wifi = true, ble = true;
 };
 inline bool valid(const SimConfig &c) {
   return c.seed && c.duration >= 30 && c.duration <= 600 && (c.wifi || c.ble) &&
-    validSimCount(c.count) && isfinite(c.centerLat) && isfinite(c.centerLon) &&
+    validSimCount(c.count) && validSimRadius(c.radiusM) &&
+    isfinite(c.centerLat) && isfinite(c.centerLon) &&
     fabs(c.centerLat)<=85 && fabs(c.centerLon)<=180 && c.model>=-1 && c.model<SimModelCount;
 }
 // Staggered online (arming / motor-spinup) schedule in index order.
-// Radio schedulers skip drones before simOnlineMs so a drone's VERY FIRST packet
-// is always emitted right at arming (height ~= 0 m) and climbs smoothly from there.
+// Radio schedulers skip drones before simOnlineMs and after SimPhase::Off.
 inline uint32_t simOnlineSpanMs(const SimConfig &c) {
   if (c.count <= 1) return 0;
   const double target = c.count <= 20 ? double(c.count) * 180.0 : 10000.0;
-  return uint32_t(fmin(target, double(c.duration) * 180.0));
+  return uint32_t(fmin(target, double(c.duration) * 160.0));
 }
 inline uint32_t simOnlineMs(const SimConfig &c, uint16_t index) {
   if (c.count <= 1 || index == 0) return 0;
@@ -69,7 +77,6 @@ inline uint16_t simActiveCount(const SimConfig &c, uint32_t elapsed) {
 inline uint32_t simSlotMs(const SimConfig &c, bool ble, uint16_t activeCount = 0) {
   const uint16_t n = activeCount ? activeCount : c.count;
   const uint32_t minimum = ble ? SimBleSlotMs : SimWifiSlotMs;
-  // Cap single-drone rate around 4 Hz (250 ms) while allowing large fleets to run at full radio cadence.
   const uint32_t target = 1000 / (n < 4 ? 4 : n);
   return target > minimum ? target : minimum;
 }
@@ -82,6 +89,7 @@ struct SimDevice {
   float opTakeoffDistM = 0;
   uint32_t onlineMs = 0;
   SimPhase phase = SimPhase::Ground;
+  bool broadcasting = false;
   uint8_t wifiMac[6]{}, bleMac[6]{};
 };
 struct SimRng {
@@ -101,6 +109,13 @@ inline double simClamp(double v, double lo, double hi) { return v < lo ? lo : v 
 inline double simNormDeg(double deg) {
   double a = fmod(deg, 360.0);
   return a < 0 ? a + 360.0 : a;
+}
+inline void simFillAlnum(SimRng &rng, char *out, size_t count) {
+  // Base-32-like human-readable uppercase alphabet (omits I/O to resemble real serials/CAA IDs).
+  static constexpr char kAlpha[] = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+  constexpr uint32_t kLen = sizeof(kAlpha) - 1;
+  for (size_t i = 0; i < count; ++i) out[i] = kAlpha[rng.next() % kLen];
+  out[count] = '\0';
 }
 // C2-smooth raised-cosine acceleration/deceleration trapezoidal profile:
 // returns position fraction p in [0, 1] and analytical dp/dt = vel in [0, 1/(T-ta)].
@@ -164,38 +179,51 @@ inline void simProject(double lat,double lon,double x,double y,double vx,double 
   outVn=-vel[0]*sin(p)*cos(l)-vel[1]*sin(p)*sin(l)+vel[2]*cos(p);
 }
 struct SimProfile {
-  double cruiseMin, cruiseMax, climbMin, climbMax, descMin, descMax, altMin, altMax;
+  double cruiseMin, cruiseMax, orbitMin, orbitMax, climbMin, climbMax, descMin, descMax, altMin, altMax;
 };
 inline SimProfile simModelProfile(const char *model) {
-  if (!strncmp(model, "avata", 5)) return {8.5, 14.5, 2.8, 4.4, 2.4, 3.6, 25.0, 82.0};
+  if (!strncmp(model, "avata", 5)) return {8.0, 13.5, 4.5, 7.5, 2.8, 4.2, 2.4, 3.6, 25.0, 82.0};
   if (!strncmp(model, "mini", 4) || !strncmp(model, "neo", 3) || !strncmp(model, "lito", 4))
-    return {4.5, 9.2, 2.0, 3.2, 1.8, 2.8, 28.0, 96.0};
-  return {5.8, 12.2, 2.4, 3.8, 2.0, 3.2, 36.0, 118.0};
+    return {4.8, 8.8, 2.6, 5.2, 2.0, 3.2, 1.8, 2.8, 30.0, 95.0};
+  return {5.8, 11.5, 3.0, 6.2, 2.4, 3.8, 2.0, 3.2, 38.0, 118.0};
 }
 inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elapsed, SimDevice &d) {
   if (!valid(cfg) || index >= cfg.count) return false;
   const uint32_t seed = cfg.seed;
   d = SimDevice{};
   d.onlineMs = simOnlineMs(cfg, index);
-  snprintf(d.flight.operatorId, sizeof(d.flight.operatorId), "SIM-OP-%03u", unsigned(index + 1));
+
+  // Realistic non-sequential Operator/Controller ID (16-char CAA/UOM-style alphanumeric, no hyphens or 001..100).
+  SimRng idRng(seed ^ 0x51A7BEEFu, uint32_t(index) * 2654435761u + 17u);
+  static constexpr const char *kOpPrefixes[] = {"CHN", "UAS"};
+  const char *opPfx = kOpPrefixes[idRng.next() & 1u];
+  char opTail[14];
+  simFillAlnum(idRng, opTail, 13);
+  snprintf(d.flight.operatorId, sizeof(d.flight.operatorId), "%s%s", opPfx, opTail);
+
   // Coprime permutation of 0..99: twenty models each occur five times in mixed fleets.
   const unsigned model = cfg.model < 0 ? (((index * 37 + seed % 100) % 100) % SimModelCount) : unsigned(cfg.model);
   snprintf(d.model, sizeof(d.model), "%s", SimModels[model]);
+  char snTail[13];
+  simFillAlnum(idRng, snTail, 12);
   if (const char *prefix = simModelPrefix(d.model))
-    snprintf(d.flight.uasId, sizeof(d.flight.uasId), "%sI%08lX%03u", prefix, (unsigned long)seed, unsigned(index + 1));
+    snprintf(d.flight.uasId, sizeof(d.flight.uasId), "%s%s", prefix, snTail);
   else
-    snprintf(d.flight.uasId, sizeof(d.flight.uasId), "SIM-%08lX-%03u", (unsigned long)seed, unsigned(index + 1));
+    snprintf(d.flight.uasId, sizeof(d.flight.uasId), "UAS4%s", snTail);
 
-  // Natural pilot distribution inside 10 km: 7 scenic clusters (~65%) + free background scatter (~35%).
+  // Natural pilot distribution inside configurable radiusM:
+  // 7 scenic hotspots (~65%) + organic scatter (~35%), scaled cleanly to cfg.radiusM.
+  const double areaR = double(cfg.radiusM);
+  const double pilotMaxR = fmax(50.0, areaR * 0.88);
   SimRng globalRng(seed, 0xA11CEu);
   constexpr int ClusterCount = 7;
   double clusterE[ClusterCount]{}, clusterN[ClusterCount]{}, clusterSpread[ClusterCount]{};
   for (int k = 0; k < ClusterCount; ++k) {
-    const double cr = globalRng.range(700.0, 7400.0);
+    const double cr = globalRng.range(areaR * 0.08, areaR * 0.72);
     const double ca = globalRng.range(0.0, 2.0 * SimPi);
     clusterE[k] = cr * cos(ca);
     clusterN[k] = cr * sin(ca);
-    clusterSpread[k] = globalRng.range(450.0, 1750.0);
+    clusterSpread[k] = globalRng.range(areaR * 0.05, areaR * 0.18);
   }
 
   SimRng rng(seed, uint32_t(index) + 1u);
@@ -208,21 +236,33 @@ inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elaps
       opE = clusterE[cid] + spread * cos(a);
       opN = clusterN[cid] + spread * sin(a);
     } else {
-      const double r = 8700.0 * sqrt(rng.unit());
+      const double r = pilotMaxR * sqrt(rng.unit());
       const double a = rng.range(0.0, 2.0 * SimPi);
       opE = r * cos(a);
       opN = r * sin(a);
     }
     const double rOp = hypot(opE, opN);
-    if (rOp > 9000.0) { opE *= 9000.0 / rOp; opN *= 9000.0 / rOp; }
+    if (rOp > pilotMaxR) { opE *= pilotMaxR / rOp; opN *= pilotMaxR / rOp; }
   }
 
-  // Takeoff point sits near operator GPS within (1.2 m .. 4.8 m), random direction, never overlapping.
+  // Takeoff point sits near operator/controller GPS within 1.2..4.8 m, random angle, never overlapping.
   const double opDist = rng.range(1.2, 4.8);
   const double opAngle = rng.range(0.0, 2.0 * SimPi);
   const double toE = opE + opDist * sin(opAngle);
   const double toN = opN + opDist * cos(opAngle);
   d.opTakeoffDistM = float(opDist);
+
+  // Landing spot sits within +-20 m of takeoff point (2.0..18.5 m random offset, natural manual/RTH landing).
+  const double landDist = rng.range(2.0, 18.5);
+  const double landAngle = rng.range(0.0, 2.0 * SimPi);
+  double landE = toE + landDist * sin(landAngle);
+  double landN = toN + landDist * cos(landAngle);
+  const double rLandArea = hypot(landE, landN);
+  if (rLandArea > areaR - 5.0 && rLandArea > 1e-3) {
+    // Keep landing inside areaR while still within 20 m of takeoff
+    landE = toE - landDist * sin(landAngle);
+    landN = toN - landDist * cos(landAngle);
+  }
 
   double unusedE, unusedN;
   simProject(cfg.centerLat, cfg.centerLon, opE, opN, 0, 0, d.flight.opLat, d.flight.opLon, unusedE, unusedN);
@@ -230,205 +270,275 @@ inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elaps
   d.takeoffAltitude = 10.0f + float(int(rng.range(0.0, 36.0))) * 0.5f;
   d.flight.opAltitude = d.takeoffAltitude + 1.5f;
 
-  // Realistic human-pilot flight plan starting IMMEDIATELY at onlineMs (motor arming):
-  // 1) Constant-acceleration liftoff (0 .. tLift ~1.6-2.5s): clears ground to ~2.5-4.5 m
-  // 2) Diagonal climb-out (leg 0): simultaneously climbs to cruiseH AND flies outward to WP1
-  // 3) Purposeful multi-leg waypoint flight with hover pauses (5-18s) & altitude adjustments
-  // 4) Optional late-stage Return-to-Home (~45% on >= 55 s runs) -> vertical landing -> landed.
+  // Human aerial-photography flight around a target building/landmark:
+  // 1) Arm & constant-acceleration liftoff (tLift: 1.5..2.3 s, 0 -> ~3-4 m)
+  // 2) Diagonal climb-out to the orbit entry point around a target building (simultaneous climb + fly out)
+  // 3) Framing hover (2.5..5.5 s) pointing at the building
+  // 4) Smooth cinematic POI orbit around the building (110..260 deg arc, optional gentle altitude sweep)
+  // 5) Mid-shoot hover pause (4..12 s)
+  // 6) Optional extra cinematic pass (pull-back / fly-by + hover, or second orbit arc on longer runs)
+  // 7) Return smoothly to landing spot (within +-20 m of takeoff) -> brief hover -> vertical landing ->
+  //    3..5 s ground disarm (ODID_STATUS_GROUND) -> Power Off (SimPhase::Off, stops broadcasting!).
   const SimProfile prof = simModelProfile(d.model);
   const double dur = double(cfg.duration);
   const double climbRate = rng.range(prof.climbMin, prof.climbMax);
   const double descRate = rng.range(prof.descMin, prof.descMax);
-  const double baseCruiseSpeed = rng.range(prof.cruiseMin, prof.cruiseMax);
-  const double altCap = dur <= 40.0 ? fmin(prof.altMax, 52.0) : prof.altMax;
+  const double cruiseSpeed = rng.range(prof.cruiseMin, prof.cruiseMax);
+  const double orbitSpeed = rng.range(prof.orbitMin, prof.orbitMax);
+
+  const double altCap = dur <= 40.0 ? fmin(prof.altMax, 48.0) : prof.altMax;
   const double altFloor = fmin(prof.altMin, altCap - 6.0);
   const double cruiseH = rng.range(altFloor, altCap);
-  const double tLift = rng.range(1.6, 2.5);
-  const double accelZ = climbRate / tLift; // constant upward acceleration ~1.0 .. 2.2 m/s^2
+  const double tLift = rng.range(1.5, 2.2);
+  const double accelZ = climbRate / tLift;
   const double hLift = 0.5 * accelZ * tLift * tLift;
   double tClimbCont = 0.0, tmpH = 0.0, tmpVz = 0.0;
   simClimbContinuation(0.0, hLift, cruiseH, climbRate, tClimbCont, tmpH, tmpVz);
 
-  // Mission style: 0=sightseeing polyline, 1=out-and-back photo, 2=multi-stop inspection, 3=long straight run
-  const uint32_t style = rng.next() % 4u;
-  const double maxRangeFromHome = style == 3 ? 760.0 : style == 2 ? 360.0 : 540.0;
-  const bool willRth = (dur >= 55.0) && (rng.unit() < 0.45);
-  const double rthTriggerAt = dur * rng.range(0.45, 0.68);
+  // Budget mission distances cleanly to availFlight so every drone flies at realistic speed
+  // (never compressed/overspeed) and completes orbit -> return -> landing (+-20 m) -> disarm -> power-off!
+  const double onlineSec = double(d.onlineMs) / 1000.0;
+  const double availFlight = fmax(22.0, dur - onlineSec);
+  const double targetEndFlight = (cfg.count == 1)
+    ? (availFlight * 0.88)
+    : (availFlight * rng.range(0.76, 0.96));
+  const double tLandHold = 1.8;
+  const double tDisarmGround = rng.range(3.0, 4.8);
+  const double landEst = simClamp(fmax(cruiseH, 28.0) / descRate, 5.5, 24.0);
+  const double airBudget = fmax(12.0, targetEndFlight - tLift - tLandHold - landEst - tDisarmGround);
 
-  double bearing = rng.range(0.0, 2.0 * SimPi);
-  const double initHeading = simNormDeg(bearing * 180.0 / SimPi);
+  // Pick a realistic target building position within +-10 km of controller, inside areaR, and reachable in airBudget.
+  const double maxShootRange = fmin(SimMaxPilotRange * 0.92, fmin(areaR * 0.48, airBudget * cruiseSpeed * 0.17));
+  const double bldgDistMin = fmin(fmax(95.0, tClimbCont * 3.8 + 45.0), fmax(58.0, maxShootRange * 0.72));
+  const double bldgDistMax = fmax(bldgDistMin + 18.0, fmin(1600.0, maxShootRange));
+  const double bldgDist = rng.range(bldgDistMin, bldgDistMax);
+  // Point generally inward if pilot is near the outer boundary of areaR so the whole shoot stays inside areaR.
+  double bldgAz = rng.range(0.0, 2.0 * SimPi);
+  if (hypot(opE, opN) > areaR * 0.55) {
+    bldgAz = atan2(-opE, -opN) + rng.range(-1.15, 1.15);
+  }
+  double bldgE = toE + bldgDist * sin(bldgAz);
+  double bldgN = toN + bldgDist * cos(bldgAz);
+
+  // Orbit geometry around the target building: radius 24..72 m, keeping orbit entry clearly away from takeoff.
+  const double maxOrbitR = fmin(72.0, fmin(areaR * 0.16, bldgDist * 0.38));
+  const double minOrbitR = fmin(24.0, fmax(15.0, maxOrbitR * 0.55));
+  const double orbitR = rng.range(minOrbitR, fmax(minOrbitR + 4.0, maxOrbitR));
+  const double safeArea = fmax(50.0, areaR - orbitR - 20.0);
+  const double rBldgArea = hypot(bldgE, bldgN);
+  if (rBldgArea > safeArea && rBldgArea > 1e-3) {
+    bldgE *= safeArea / rBldgArea;
+    bldgN *= safeArea / rBldgArea;
+  }
+  const double rBldgOp = hypot(bldgE - opE, bldgN - opN);
+  const double safeOp = SimMaxPilotRange - orbitR - 80.0;
+  if (rBldgOp > safeOp && rBldgOp > 1e-3) {
+    bldgE = opE + (bldgE - opE) * (safeOp / rBldgOp);
+    bldgN = opN + (bldgN - opN) * (safeOp / rBldgOp);
+  }
+
+  // Orbit entry point sits on the side of the building facing the takeoff pad.
+  const double entryAngle = atan2(toN - bldgN, toE - bldgE);
+  const double entryE = bldgE + orbitR * cos(entryAngle);
+  const double entryN = bldgN + orbitR * sin(entryAngle);
+  const double orbitSign = (rng.unit() < 0.5) ? 1.0 : -1.0;
+  const double maxArcByTime = simClamp((airBudget * 0.22 * orbitSpeed) / fmax(15.0, orbitR), 1.4, 4.2);
+  const double minArc = fmin(1.85, maxArcByTime * 0.7);
+  const double orbitArc = orbitSign * rng.range(minArc, fmax(minArc + 0.15, maxArcByTime));
+  const double orbitEndAngle = entryAngle + orbitArc;
+  const double orbitEndE = bldgE + orbitR * cos(orbitEndAngle);
+  const double orbitEndN = bldgN + orbitR * sin(orbitEndAngle);
+  const double orbitEndH = simClamp(cruiseH + rng.range(-10.0, 14.0), 22.0, altCap);
+
+  const double outDist = hypot(entryE - toE, entryN - toN);
+  const double tOut = simClamp(outDist / cruiseSpeed + 2.6, fmax(5.5, tClimbCont + 0.8), 60.0);
+  const double tFrameHover = rng.range(dur <= 40.0 ? 1.5 : 2.5, dur <= 40.0 ? 2.5 : 5.0);
+  const double orbitLen = fabs(orbitArc) * orbitR;
+  const double tOrbit = simClamp(orbitLen / orbitSpeed + 2.6, 6.0, 58.0);
+  const double tMidHover = rng.range(dur <= 40.0 ? 1.5 : 3.5, dur <= 40.0 ? 3.0 : 9.0);
+
+  // Build up to 6 additional cinematic shots (linear pull-back/fly-by passes or counter-orbits) for long runs (60-600 s).
+  const double initDir = outDist > 1e-3 ? simNormDeg(atan2(entryE - toE, entryN - toN) * 180.0 / SimPi) : simNormDeg(bldgAz * 180.0 / SimPi);
 
   double curE = toE, curN = toN, curH = 0.0;
   double curVe = 0.0, curVn = 0.0, curVz = 0.0;
-  double curHeading = initHeading;
+  double curHeading = initDir;
   SimPhase phase = SimPhase::Ground;
 
-  // Before arming (or at preview elapsed==0), aircraft sits on ground at takeoff pad.
   if (elapsed == 0 || elapsed <= d.onlineMs) {
     phase = SimPhase::Ground;
     curE = toE; curN = toN; curH = 0.0;
-    curVe = 0.0; curVn = 0.0; curVz = 0.0;
-    curHeading = initHeading;
+    curHeading = initDir;
   } else {
     const double tFlight = double(elapsed - d.onlineMs) / 1000.0;
     if (tFlight <= tLift) {
-      // Immediate constant-acceleration liftoff from height=0 right after arming.
+      // Immediate constant-acceleration liftoff right after arming.
       phase = SimPhase::Takeoff;
       curE = toE; curN = toN;
       curH = 0.5 * accelZ * tFlight * tFlight;
       curVz = accelZ * tFlight;
-      curHeading = initHeading;
+      curHeading = initDir;
+    } else if (tFlight <= tLift + tOut) {
+      // Simultaneous climb-out + fly outward toward building orbit entry!
+      const double dt = tFlight - tLift;
+      double p, dpdt;
+      simTrapezoid(dt, tOut, 2.6, p, dpdt);
+      const double de = entryE - toE, dn = entryN - toN;
+      curE = toE + de * p;
+      curN = toN + dn * p;
+      curVe = de * dpdt;
+      curVn = dn * dpdt;
+      double dummyT;
+      simClimbContinuation(dt, hLift, cruiseH, climbRate, dummyT, curH, curVz);
+      phase = (dt < tClimbCont) ? SimPhase::Takeoff : SimPhase::Cruise;
+      curHeading = hypot(curVe, curVn) > 0.05 ? simNormDeg(atan2(curVe, curVn) * 180.0 / SimPi) : initDir;
+    } else if (tFlight <= tLift + tOut + tFrameHover) {
+      // Framing hover pointing smoothly toward the building center.
+      phase = SimPhase::Hover;
+      curE = entryE; curN = entryN; curH = cruiseH;
+      curHeading = simNormDeg(atan2(bldgE - entryE, bldgN - entryN) * 180.0 / SimPi);
+    } else if (tFlight <= tLift + tOut + tFrameHover + tOrbit) {
+      // Cinematic POI orbit around the building!
+      phase = SimPhase::Cruise;
+      const double dt = tFlight - (tLift + tOut + tFrameHover);
+      double p, dpdt;
+      simTrapezoid(dt, tOrbit, 2.6, p, dpdt);
+      const double ang = entryAngle + orbitArc * p;
+      const double dang = orbitArc * dpdt;
+      curE = bldgE + orbitR * cos(ang);
+      curN = bldgN + orbitR * sin(ang);
+      curVe = -orbitR * sin(ang) * dang;
+      curVn =  orbitR * cos(ang) * dang;
+      curH = cruiseH + (orbitEndH - cruiseH) * p;
+      curVz = (orbitEndH - cruiseH) * dpdt;
+      curHeading = hypot(curVe, curVn) > 0.05 ? simNormDeg(atan2(curVe, curVn) * 180.0 / SimPi)
+                                              : simNormDeg(atan2(bldgE - curE, bldgN - curN) * 180.0 / SimPi);
+    } else if (tFlight <= tLift + tOut + tFrameHover + tOrbit + tMidHover) {
+      // Hover pause looking at the building after completing orbit.
+      phase = SimPhase::Hover;
+      curE = orbitEndE; curN = orbitEndN; curH = orbitEndH;
+      const double dt = tFlight - (tLift + tOut + tFrameHover + tOrbit);
+      const double bldgDir = simNormDeg(atan2(bldgE - orbitEndE, bldgN - orbitEndN) * 180.0 / SimPi);
+      curHeading = simNormDeg(bldgDir + sin(dt * 0.4) * 8.0);
     } else {
-      double cursor = tLift;
+      // Extended filming passes (linear reveal/pull-back + hover around building) until return trigger,
+      // then smooth Return -> Landing within +-20 m of takeoff -> Ground disarm -> Power Off!
+      double cursor = tLift + tOut + tFrameHover + tOrbit + tMidHover;
+      double prevE = orbitEndE, prevN = orbitEndN, prevH = orbitEndH;
+      double lastHeading = simNormDeg(atan2(bldgE - prevE, bldgN - prevN) * 180.0 / SimPi);
       bool resolved = false;
-      double prevE = toE, prevN = toN, prevH = cruiseH, lastHeading = initHeading;
 
-      constexpr int MaxLegs = 30;
-      for (int k = 0; k < MaxLegs && !resolved; ++k) {
-        double dist = 0.0;
-        if (style == 0) {
-          if (k > 0) bearing += (rng.unit() < 0.5 ? 1.0 : -1.0) * rng.range(0.55, 1.85);
-          dist = rng.range(dur <= 40.0 ? 70.0 : 120.0, dur <= 40.0 ? 180.0 : 380.0);
-        } else if (style == 1) {
-          if (k % 3 == 0) dist = rng.range(dur <= 40.0 ? 90.0 : 170.0, dur <= 40.0 ? 210.0 : 460.0);
-          else if (k % 3 == 1) { bearing += (rng.unit() < 0.5 ? 1.0 : -1.0) * rng.range(1.2, 1.9); dist = rng.range(60.0, 190.0); }
-          else { bearing = atan2(toE - prevE, toN - prevN) + rng.range(-0.35, 0.35); dist = fmin(hypot(toE - prevE, toN - prevN) * 0.7, 320.0); }
-        } else if (style == 2) {
-          if (k > 0) bearing += rng.range(-2.1, 2.1);
-          dist = rng.range(60.0, 220.0);
-        } else {
-          if (k > 0) bearing += (rng.unit() < 0.5 ? 1.0 : -1.0) * rng.range(0.35, 1.25);
-          dist = rng.range(dur <= 40.0 ? 100.0 : 220.0, dur <= 40.0 ? 230.0 : 620.0);
+      constexpr int MaxExtraShots = 12;
+      for (int s = 0; s < MaxExtraShots && !resolved; ++s) {
+        // Estimate remaining time needed to return, land, and disarm cleanly before targetEndFlight.
+        const double retD = hypot(landE - prevE, landN - prevN);
+        const double tRetNeed = simClamp(retD / cruiseSpeed + 2.6, 5.5, 55.0);
+        const double rthH = fmax(prevH, 30.0);
+        const double tLandNeed = simClamp(rthH / descRate, 6.0, 28.0);
+        const double finishNeed = tRetNeed + tLandHold + tLandNeed + tDisarmGround;
+
+        if (cursor + 16.0 + finishNeed > targetEndFlight) break;
+
+        // Cinematic linear pass / pull-back / reverse side-track around the building
+        const double shotAngle = atan2(prevN - bldgN, prevE - bldgE) + (rng.unit() < 0.5 ? 1.0 : -1.0) * rng.range(0.85, 1.95);
+        const double shotR = rng.range(orbitR * 0.85, fmin(orbitR * 2.4, fmax(orbitR + 40.0, areaR * 0.25)));
+        double nextE = bldgE + shotR * cos(shotAngle);
+        double nextN = bldgN + shotR * sin(shotAngle);
+        const double rnArea = hypot(nextE, nextN);
+        if (rnArea > areaR - 20.0 && rnArea > 1e-3) { nextE *= (areaR - 20.0) / rnArea; nextN *= (areaR - 20.0) / rnArea; }
+        const double rnOp = hypot(nextE - opE, nextN - opN);
+        if (rnOp > SimMaxPilotRange - 50.0 && rnOp > 1e-3) {
+          nextE = opE + (nextE - opE) * ((SimMaxPilotRange - 50.0) / rnOp);
+          nextN = opN + (nextN - opN) * ((SimMaxPilotRange - 50.0) / rnOp);
         }
-        double nextE = prevE + dist * sin(bearing);
-        double nextN = prevN + dist * cos(bearing);
-        const double dhHome = hypot(nextE - toE, nextN - toN);
-        if (dhHome > maxRangeFromHome) {
-          bearing = atan2(toE - prevE, toN - prevN) + rng.range(-0.85, 0.85);
-          dist = rng.range(90.0, 300.0);
-          nextE = prevE + dist * sin(bearing);
-          nextN = prevN + dist * cos(bearing);
-          const double dh2 = hypot(nextE - toE, nextN - toN);
-          if (dh2 > maxRangeFromHome) {
-            nextE = toE + (nextE - toE) * (maxRangeFromHome / dh2);
-            nextN = toN + (nextN - toN) * (maxRangeFromHome / dh2);
-          }
-        }
-        const double rc = hypot(nextE, nextN);
-        if (rc > 9700.0) { nextE *= 9700.0 / rc; nextN *= 9700.0 / rc; }
+        const double nextH = simClamp(prevH + rng.range(-14.0, 18.0), 22.0, altCap);
+        const double passDist = hypot(nextE - prevE, nextN - prevN);
+        const double passSpeed = simClamp(rng.range(orbitSpeed, cruiseSpeed), 3.0, 12.0);
+        const double tPass = simClamp(passDist / passSpeed + 2.4, 6.0, 42.0);
+        const double tPause = rng.range(4.0, 12.0);
+        const double passDir = passDist > 1e-3 ? simNormDeg(atan2(nextE - prevE, nextN - prevN) * 180.0 / SimPi) : lastHeading;
 
-        const double de = nextE - prevE, dn = nextN - prevN;
-        const double stepDist = hypot(de, dn);
-        const double legSpeed = simClamp(baseCruiseSpeed * rng.range(0.75, 1.15), 3.0, 16.0);
-        double legDur = simClamp((stepDist / legSpeed) + 2.6, 5.0, 62.0);
-        // Leg 0 is diagonal climb-out: ensure leg lasts at least as long as the climb to cruiseH.
-        if (k == 0 && legDur < tClimbCont + 1.0) legDur = tClimbCont + 1.0;
-        const double legBow = (rng.unit() < 0.6) ? (rng.range(-1.0, 1.0) * fmin(16.0, stepDist * 0.045)) : 0.0;
-        const double deltaH = (k == 0) ? 0.0 : ((rng.unit() < 0.65) ? rng.range(-18.0, 22.0) : 0.0);
-        const double nextH = (k == 0) ? cruiseH : simClamp(prevH + deltaH, 20.0, altCap);
-        const double hoverDur = style == 2 ? rng.range(7.0, 18.0) : rng.range(dur <= 40.0 ? 3.5 : 5.0, dur <= 40.0 ? 8.0 : 16.0);
-        const double hoverPan = (rng.unit() < 0.55) ? rng.range(-10.0, 10.0) : 0.0;
+        if (cursor + tPass + tPause + finishNeed > targetEndFlight + 3.0) break;
 
-        const double legDir = stepDist > 1e-3 ? simNormDeg(atan2(de, dn) * 180.0 / SimPi) : lastHeading;
-        const double nx = stepDist > 1e-3 ? -dn / stepDist : 0.0;
-        const double ny = stepDist > 1e-3 ?  de / stepDist : 0.0;
-
-        if (tFlight <= cursor + legDur) {
-          const double dt = tFlight - cursor;
+        if (tFlight <= cursor + tPass) {
+          phase = SimPhase::Cruise;
           double p, dpdt;
-          simTrapezoid(dt, legDur, 2.8, p, dpdt);
-          const double bow = legBow * sin(SimPi * p);
-          const double dbow = legBow * SimPi * cos(SimPi * p) * dpdt;
-          curE = prevE + de * p + nx * bow;
-          curN = prevN + dn * p + ny * bow;
-          curVe = de * dpdt + nx * dbow;
-          curVn = dn * dpdt + ny * dbow;
-          if (k == 0) {
-            // Simultaneous climb + outward flight!
-            double dummyT;
-            simClimbContinuation(dt, hLift, cruiseH, climbRate, dummyT, curH, curVz);
-            phase = (dt < tClimbCont) ? SimPhase::Takeoff : SimPhase::Cruise;
-          } else {
-            curH = prevH + (nextH - prevH) * p;
-            curVz = (nextH - prevH) * dpdt;
-            phase = SimPhase::Cruise;
-          }
-          curHeading = hypot(curVe, curVn) > 0.05 ? simNormDeg(atan2(curVe, curVn) * 180.0 / SimPi) : legDir;
+          simTrapezoid(tFlight - cursor, tPass, 2.6, p, dpdt);
+          curE = prevE + (nextE - prevE) * p;
+          curN = prevN + (nextN - prevN) * p;
+          curVe = (nextE - prevE) * dpdt;
+          curVn = (nextN - prevN) * dpdt;
+          curH = prevH + (nextH - prevH) * p;
+          curVz = (nextH - prevH) * dpdt;
+          curHeading = hypot(curVe, curVn) > 0.05 ? simNormDeg(atan2(curVe, curVn) * 180.0 / SimPi) : passDir;
           resolved = true;
           break;
         }
-        cursor += legDur;
-        prevE = nextE; prevN = nextN; prevH = nextH; lastHeading = legDir;
+        cursor += tPass;
+        prevE = nextE; prevN = nextN; prevH = nextH; lastHeading = passDir;
 
-        if (tFlight <= cursor + hoverDur) {
+        if (tFlight <= cursor + tPause) {
           phase = SimPhase::Hover;
           curE = prevE; curN = prevN; curH = prevH;
-          curVe = 0.0; curVn = 0.0; curVz = 0.0;
-          curHeading = simNormDeg(lastHeading + hoverPan * (tFlight - cursor));
+          curHeading = simNormDeg(atan2(bldgE - prevE, bldgN - prevN) * 180.0 / SimPi);
           resolved = true;
           break;
         }
-        cursor += hoverDur;
-        lastHeading = simNormDeg(lastHeading + hoverPan * hoverDur);
-
-        const double totalElapsedAtCursor = double(d.onlineMs) / 1000.0 + cursor;
-        if (willRth && totalElapsedAtCursor >= rthTriggerAt) {
-          const double rde = toE - prevE, rdn = toN - prevN;
-          const double rDist = hypot(rde, rdn);
-          const double rthH = fmax(prevH, 32.0);
-          const double rthSpeed = simClamp(baseCruiseSpeed * 0.95, 4.0, 12.0);
-          const double tReturn = simClamp((rDist / rthSpeed) + 2.6, 5.0, 55.0);
-          const double tRthHold = 2.0;
-          const double tLand = simClamp(rthH / descRate, 6.0, 30.0);
-          const double rthDir = rDist > 1e-3 ? simNormDeg(atan2(rde, rdn) * 180.0 / SimPi) : lastHeading;
-
-          if (tFlight <= cursor + tReturn) {
-            phase = SimPhase::Return;
-            double p, dpdt;
-            simTrapezoid(tFlight - cursor, tReturn, 2.6, p, dpdt);
-            curE = prevE + rde * p;
-            curN = prevN + rdn * p;
-            curVe = rde * dpdt;
-            curVn = rdn * dpdt;
-            curH = prevH + (rthH - prevH) * p;
-            curVz = (rthH - prevH) * dpdt;
-            curHeading = hypot(curVe, curVn) > 0.05 ? simNormDeg(atan2(curVe, curVn) * 180.0 / SimPi) : rthDir;
-          } else if (tFlight <= cursor + tReturn + tRthHold) {
-            phase = SimPhase::Hover;
-            curE = toE; curN = toN; curH = rthH;
-            curHeading = rthDir;
-          } else if (tFlight < cursor + tReturn + tRthHold + tLand) {
-            phase = SimPhase::Landing;
-            double p, dpdt;
-            simTrapezoid(tFlight - (cursor + tReturn + tRthHold), tLand, 2.2, p, dpdt);
-            curE = toE; curN = toN;
-            curH = fmax(0.0, rthH * (1.0 - p));
-            curVz = -rthH * dpdt;
-            curHeading = rthDir;
-          } else {
-            phase = SimPhase::Landed;
-            curE = toE; curN = toN; curH = 0.0;
-            curVe = 0.0; curVn = 0.0; curVz = 0.0;
-            curHeading = rthDir;
-          }
-          resolved = true;
-          break;
-        }
+        cursor += tPause;
       }
 
       if (!resolved) {
-        phase = SimPhase::Hover;
-        curE = prevE; curN = prevN; curH = prevH;
-        curVe = 0.0; curVn = 0.0; curVz = 0.0;
-        curHeading = lastHeading;
+        // Return to landing point within +-20 m of takeoff -> hover -> vertical landing -> disarm -> POWER OFF!
+        const double rde = landE - prevE, rdn = landN - prevN;
+        const double rDist = hypot(rde, rdn);
+        const double rthH = fmax(prevH, 28.0);
+        const double rthSpeed = simClamp(cruiseSpeed * 0.95, 4.5, 12.5);
+        const double tReturn = simClamp(rDist / rthSpeed + 2.4, 5.0, 55.0);
+        const double tLand = simClamp(rthH / descRate, 5.5, 28.0);
+        const double rthDir = rDist > 1e-3 ? simNormDeg(atan2(rde, rdn) * 180.0 / SimPi) : lastHeading;
+
+        if (tFlight <= cursor + tReturn) {
+          phase = SimPhase::Return;
+          double p, dpdt;
+          simTrapezoid(tFlight - cursor, tReturn, 2.4, p, dpdt);
+          curE = prevE + rde * p;
+          curN = prevN + rdn * p;
+          curVe = rde * dpdt;
+          curVn = rdn * dpdt;
+          curH = prevH + (rthH - prevH) * p;
+          curVz = (rthH - prevH) * dpdt;
+          curHeading = hypot(curVe, curVn) > 0.05 ? simNormDeg(atan2(curVe, curVn) * 180.0 / SimPi) : rthDir;
+        } else if (tFlight <= cursor + tReturn + tLandHold) {
+          phase = SimPhase::Hover;
+          curE = landE; curN = landN; curH = rthH;
+          curHeading = rthDir;
+        } else if (tFlight < cursor + tReturn + tLandHold + tLand) {
+          phase = SimPhase::Landing;
+          double p, dpdt;
+          simTrapezoid(tFlight - (cursor + tReturn + tLandHold), tLand, 2.0, p, dpdt);
+          curE = landE; curN = landN;
+          curH = fmax(0.0, rthH * (1.0 - p));
+          curVz = -rthH * dpdt;
+          curHeading = rthDir;
+        } else if (tFlight < cursor + tReturn + tLandHold + tLand + tDisarmGround) {
+          phase = SimPhase::Landed;
+          curE = landE; curN = landN; curH = 0.0;
+          curHeading = rthDir;
+        } else {
+          // Disarmed & powered off: stops emitting RID!
+          phase = SimPhase::Off;
+          curE = landE; curN = landN; curH = 0.0;
+          curHeading = rthDir;
+        }
       }
     }
   }
 
   double ve = 0.0, vn = 0.0;
   simProject(cfg.centerLat, cfg.centerLon, curE, curN, curVe, curVn, d.flight.lat, d.flight.lon, ve, vn);
-  const bool onGround = (phase == SimPhase::Ground || phase == SimPhase::Landed);
+  const bool onGround = (phase == SimPhase::Ground || phase == SimPhase::Landed || phase == SimPhase::Off);
   d.phase = phase;
+  d.broadcasting = (elapsed >= d.onlineMs) && (phase != SimPhase::Off);
   d.flight.height = onGround ? 0.0f : float(fmax(0.0, curH));
   d.flight.altitude = d.takeoffAltitude + d.flight.height;
   d.speed = onGround ? 0.0f : float(hypot(ve, vn));
@@ -496,18 +606,19 @@ struct SimCursor {
   uint16_t index=0;
   uint32_t slots=0,cycles=0,cycleStarted=0,lastCycleMs=0;
   uint16_t unique=0;
-  // Alternate Operator (FIXED) and Takeoff across cycles so each drone gets 2x faster GPS updates!
-  // Cycle 0: FIXED (operator), Cycle 1: TAKEOFF, Cycle 2: FIXED, Cycle 3: FIXED, Cycle 4: TAKEOFF...
   bool sendTakeoff() const { return (cycles % 3) == 1; }
-  void sent(uint32_t now, uint16_t activeCount = SimCount) {
-    ++slots;
-    if (index + 1 > unique) unique = index + 1;
+  void advance(uint32_t now, uint16_t activeCount = SimCount) {
     if (++index >= activeCount) {
       index = 0;
       ++cycles;
       lastCycleMs = uint32_t(now - cycleStarted);
       cycleStarted = now;
     }
+  }
+  void sent(uint32_t now, uint16_t activeCount = SimCount) {
+    ++slots;
+    if (index + 1 > unique) unique = index + 1;
+    advance(now, activeCount);
   }
 };
 } // namespace lab

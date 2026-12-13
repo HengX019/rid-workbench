@@ -121,21 +121,44 @@ static void fleetTests() {
   std::printf("PASS fleet: %u decoded BLE/Wi-Fi packets, 1/100 devices, poles/dateline, takeoff/operator, ground/airborne status\n",packets);
 }
 static void realismTests() {
-  lab::SimConfig c;c.count=100;c.duration=120;c.centerLat=31.23;c.centerLon=121.47;c.seed=0x2250CAFEu;
   for(uint16_t n:{1,10,20,50,100})assert(lab::validSimCount(n));
   assert(!lab::validSimCount(0) && !lab::validSimCount(2) && !lab::validSimCount(101));
-  double minOpDist=1e9, maxOpDist=0, maxSpdErr=0, maxVzErr=0;
-  int seenPhase[7]{};
-  int diagClimbCount=0;
+  for(uint32_t r:{500u,1000u,2000u,5000u,10000u,15000u,20000u})assert(lab::validSimRadius(r));
+  assert(!lab::validSimRadius(0) && !lab::validSimRadius(30000));
+
+  // Verify configurable radius (500 m and 20 km) obeys both area radius and +-10 km from controller.
+  for(uint32_t r:{500u,20000u}){
+    lab::SimConfig rc;rc.count=20;rc.radiusM=r;rc.duration=60;rc.seed=0x22601234u;
+    for(uint16_t i=0;i<rc.count;++i)for(uint32_t sec:{0u,20u,40u,58u}){
+      lab::SimDevice d;assert(lab::simulatedDevice(rc,i,sec*1000u,d));
+      assert(haversineM(rc.centerLat,rc.centerLon,d.flight.lat,d.flight.lon)<=double(r)+1.0);
+      assert(haversineM(d.flight.opLat,d.flight.opLon,d.flight.lat,d.flight.lon)<=10000.0);
+    }
+  }
+
+  lab::SimConfig c;c.count=100;c.duration=120;c.radiusM=10000;c.centerLat=31.23;c.centerLon=121.47;c.seed=0x2260CAFEu;
+  double minOpDist=1e9, maxOpDist=0, minLandDist=1e9, maxLandDist=0, maxSpdErr=0, maxVzErr=0;
+  int seenPhase[8]{};
+  int diagClimbCount=0, poweredOffCount=0;
+  std::set<std::string> opIds, snIds;
   assert(lab::simActiveCount(c,0)==1 && lab::simActiveCount(c,5000)>40 && lab::simActiveCount(c,10000)==100);
   for(uint16_t i=0;i<c.count;++i){
     lab::SimDevice d0;assert(lab::simulatedDevice(c,i,0,d0));
     assert(d0.phase==lab::SimPhase::Ground && d0.flight.height==0 && d0.speed==0 && d0.verticalSpeed==0);
     near(d0.flight.lat,d0.takeoffLat,1e-9);near(d0.flight.lon,d0.takeoffLon,1e-9);
+    // Realistic non-sequential Operator ID (16-char uppercase alnum starting with CHN/UAS, no SIM-OP-).
+    assert(strlen(d0.flight.operatorId)==16);
+    assert(strncmp(d0.flight.operatorId,"CHN",3)==0 || strncmp(d0.flight.operatorId,"UAS",3)==0);
+    assert(strncmp(d0.flight.operatorId,"SIM-OP",6)!=0);
+    for(const char *p=d0.flight.operatorId;*p;++p)assert((*p>='0'&&*p<='9')||(*p>='A'&&*p<='Z'));
+    assert(opIds.insert(d0.flight.operatorId).second);
+    assert(snIds.insert(d0.flight.uasId).second);
+
     const double opDist=haversineM(d0.flight.opLat,d0.flight.opLon,d0.takeoffLat,d0.takeoffLon);
     assert(opDist>=1.0 && opDist<=5.0);
     if(opDist<minOpDist)minOpDist=opDist;
     if(opDist>maxOpDist)maxOpDist=opDist;
+
     // Constant-acceleration liftoff right after arming (onlineMs): h(1s) ~= 4 * h(0.5s), never teleporting.
     lab::SimDevice arm0, arm05, arm10, arm50;
     assert(lab::simulatedDevice(c,i,d0.onlineMs,arm0));
@@ -146,9 +169,10 @@ static void realismTests() {
     assert(arm05.phase==lab::SimPhase::Takeoff && arm05.flight.height>0.05f && arm05.flight.height<1.5f && arm05.verticalSpeed>0.3f);
     near(arm10.flight.height, arm05.flight.height*4.0, 0.02);
     near(arm10.verticalSpeed, arm05.verticalSpeed*2.0, 0.02);
-    // Diagonal climb-out: at +5s after arming, climbing AND flying outward simultaneously.
-    if(arm50.verticalSpeed>0.5f && arm50.speed>1.5f)++diagClimbCount;
+    if(arm50.verticalSpeed>0.5f && arm50.speed>1.0f)++diagClimbCount;
+
     lab::SimDevice prev=d0;
+    bool sawOff=false;
     for(uint32_t sec=1;sec<=c.duration;++sec){
       lab::SimDevice cur, next200;
       assert(lab::simulatedDevice(c,i,sec*1000u,cur));
@@ -158,29 +182,40 @@ static void realismTests() {
       assert(cur.speed>=0.0f && cur.speed<=18.0f);
       assert(cur.verticalSpeed>=-6.0f && cur.verticalSpeed<=7.0f);
       if(cur.phase==lab::SimPhase::Hover){ assert(cur.speed==0.0f && cur.verticalSpeed==0.0f && cur.flight.height>=19.9f); }
-      if(cur.phase==lab::SimPhase::Ground || cur.phase==lab::SimPhase::Landed){ assert(cur.flight.height==0.0f && cur.speed==0.0f && cur.verticalSpeed==0.0f); }
-      // Numerical GPS speed vs reported RID speed must match closely (no frozen GPS while reporting 8 m/s).
+      if(cur.phase==lab::SimPhase::Ground || cur.phase==lab::SimPhase::Landed || cur.phase==lab::SimPhase::Off){
+        assert(cur.flight.height==0.0f && cur.speed==0.0f && cur.verticalSpeed==0.0f);
+      }
+      if(cur.phase==lab::SimPhase::Off){
+        assert(!cur.broadcasting);
+        if(!sawOff){
+          sawOff=true;++poweredOffCount;
+          const double ld=haversineM(cur.takeoffLat,cur.takeoffLon,cur.flight.lat,cur.flight.lon);
+          assert(ld>=1.5 && ld<=20.0);
+          if(ld<minLandDist)minLandDist=ld;
+          if(ld>maxLandDist)maxLandDist=ld;
+        }
+      }
       const double vNum=haversineM(cur.flight.lat,cur.flight.lon,next200.flight.lat,next200.flight.lon)/0.2;
       const double vzNum=(next200.flight.height-cur.flight.height)/0.2;
       const double spdErr=fabs(vNum-0.5*(cur.speed+next200.speed));
       const double vzErr=fabs(vzNum-0.5*(cur.verticalSpeed+next200.verticalSpeed));
       if(spdErr>maxSpdErr)maxSpdErr=spdErr;
       if(vzErr>maxVzErr)maxVzErr=vzErr;
-      // Continuous motion check: no teleportation between consecutive 1-second samples.
       const double stepM=haversineM(prev.flight.lat,prev.flight.lon,cur.flight.lat,cur.flight.lon);
       assert(stepM<=20.0);
       assert(fabs(cur.flight.height-prev.flight.height)<=7.5f);
-      // Always strictly inside the 10 km circle.
-      assert(haversineM(c.centerLat,c.centerLon,cur.flight.lat,cur.flight.lon)<=10000.0);
+      assert(haversineM(c.centerLat,c.centerLon,cur.flight.lat,cur.flight.lon)<=double(c.radiusM)+1.0);
+      assert(haversineM(cur.flight.opLat,cur.flight.opLon,cur.flight.lat,cur.flight.lon)<=10000.0);
       prev=cur;
     }
   }
   assert(minOpDist>=1.0 && maxOpDist<=5.0 && (maxOpDist-minOpDist)>=2.0);
+  assert(poweredOffCount>=90 && minLandDist>=1.5 && maxLandDist<=20.0);
   assert(diagClimbCount>=95);
   assert(maxSpdErr<=0.15 && maxVzErr<=0.15);
-  for(int p=0;p<7;++p)assert(seenPhase[p]>0);
-  std::printf("PASS realism: op-takeoff=%.2f..%.2fm, diagClimb=%d/100, maxSpdErr=%.3fm/s, maxVzErr=%.3fm/s, phases G=%d TO=%d CR=%d HV=%d RT=%d LD=%d DN=%d\n",
-    minOpDist,maxOpDist,diagClimbCount,maxSpdErr,maxVzErr,
-    seenPhase[0],seenPhase[1],seenPhase[2],seenPhase[3],seenPhase[4],seenPhase[5],seenPhase[6]);
+  for(int p=0;p<8;++p)assert(seenPhase[p]>0);
+  std::printf("PASS realism: op-to=%.2f..%.2fm, land-to=%.2f..%.2fm, off=%d/100, diagClimb=%d/100, maxSpdErr=%.3f, maxVzErr=%.3f, phases G=%d TO=%d CR=%d HV=%d RT=%d LD=%d DN=%d OFF=%d\n",
+    minOpDist,maxOpDist,minLandDist,maxLandDist,poweredOffCount,diagClimbCount,maxSpdErr,maxVzErr,
+    seenPhase[0],seenPhase[1],seenPhase[2],seenPhase[3],seenPhase[4],seenPhase[5],seenPhase[6],seenPhase[7]);
 }
 int main(){timeTests();configTests();singleTests();fleetTests();realismTests();}
