@@ -378,33 +378,39 @@ bool sendBleTx() {
   return true;
 }
 bool sendSimWifi(uint32_t now) {
-  lab::SimDevice d;lab::SimMessages messages;uint8_t beacon[256];
-  if(!lab::simulatedDevice(simConfig,simWifiCursor.index,uint32_t(now-txStarted),d) ||
-     !messages.build(d,simWifiCursor.takeoff,txClock.at(now)))return false;
-  size_t n=lab::simulatedBeacon(beacon,sizeof(beacon),d,messages,uint8_t(simWifiCursor.cycles*2+simWifiCursor.takeoff),uint32_t(now-txStarted),Channel);
-  if(!n || esp_wifi_80211_tx(WIFI_IF_AP,beacon,n,true)!=ESP_OK)return false;
-  txWifi=true;simWifiCursor.sent(now,simConfig.count);return true;
+  const uint32_t elapsed = uint32_t(now - txStarted);
+  const uint16_t active = lab::simActiveCount(simConfig, elapsed);
+  if (simWifiCursor.index >= active) simWifiCursor.index = 0;
+  lab::SimDevice d; lab::SimMessages messages; uint8_t beacon[256];
+  if (!lab::simulatedDevice(simConfig, simWifiCursor.index, elapsed, d) ||
+      !messages.build(d, simWifiCursor.sendTakeoff(), txClock.at(now))) return false;
+  size_t n = lab::simulatedBeacon(beacon, sizeof(beacon), d, messages, uint8_t(simWifiCursor.cycles), elapsed, Channel);
+  if (!n || esp_wifi_80211_tx(WIFI_IF_AP, beacon, n, true) != ESP_OK) return false;
+  txWifi = true; simWifiCursor.sent(now, active); return true;
 }
 bool sendSimBle(uint32_t now) {
-  int stopped=stopBle();if(stopped && stopped!=BLE_HS_EALREADY)return false;
-  if(!bleTxConfigured){
-    ble_gap_ext_adv_params params{};params.own_addr_type=BLE_OWN_ADDR_RANDOM;
-    params.primary_phy=BLE_HCI_LE_PHY_1M;params.secondary_phy=BLE_HCI_LE_PHY_1M;
-    params.itvl_min=32;params.itvl_max=32;params.channel_map=7;params.tx_power=radioConfig.bleDbm;
-    int8_t selected=127;radioBleError=ble_gap_ext_adv_configure(0,&params,&selected,nullptr,nullptr);
-    blePowerValid=!radioBleError && selected!=127;
-    if(!blePowerValid)return false;bleActualDbm=selected;
-    bleTxConfigured=true;
+  int stopped = stopBle(); if (stopped && stopped != BLE_HS_EALREADY) return false;
+  if (!bleTxConfigured) {
+    ble_gap_ext_adv_params params{}; params.own_addr_type = BLE_OWN_ADDR_RANDOM;
+    params.primary_phy = BLE_HCI_LE_PHY_1M; params.secondary_phy = BLE_HCI_LE_PHY_1M;
+    params.itvl_min = 32; params.itvl_max = 32; params.channel_map = 7; params.tx_power = radioConfig.bleDbm;
+    int8_t selected = 127; radioBleError = ble_gap_ext_adv_configure(0, &params, &selected, nullptr, nullptr);
+    blePowerValid = !radioBleError && selected != 127;
+    if (!blePowerValid) return false; bleActualDbm = selected;
+    bleTxConfigured = true;
   }
-  lab::SimDevice d;lab::SimMessages messages;uint8_t ad[lab::SimMessages::AdSize];
-  if(!lab::simulatedDevice(simConfig,simBleCursor.index,uint32_t(now-txStarted),d) ||
-     !messages.build(d,simBleCursor.takeoff,txClock.at(now)))return false;
-  ble_addr_t addr{};addr.type=BLE_ADDR_RANDOM;for(size_t i=0;i<6;++i)addr.val[i]=d.bleMac[5-i];
-  if(ble_gap_ext_adv_set_addr(0,&addr))return false;
-  messages.ble(ad,uint8_t(simBleCursor.cycles*2+simBleCursor.takeoff));
-  os_mbuf *data=ble_hs_mbuf_from_flat(ad,sizeof(ad));if(!data)return false;
-  if(ble_gap_ext_adv_set_data(0,data) || ble_gap_ext_adv_start(0,0,0))return false;
-  simBleCursor.sent(now,simConfig.count);return true;
+  const uint32_t elapsed = uint32_t(now - txStarted);
+  const uint16_t active = lab::simActiveCount(simConfig, elapsed);
+  if (simBleCursor.index >= active) simBleCursor.index = 0;
+  lab::SimDevice d; lab::SimMessages messages; uint8_t ad[lab::SimMessages::AdSize];
+  if (!lab::simulatedDevice(simConfig, simBleCursor.index, elapsed, d) ||
+      !messages.build(d, simBleCursor.sendTakeoff(), txClock.at(now))) return false;
+  ble_addr_t addr{}; addr.type = BLE_ADDR_RANDOM; for (size_t i = 0; i < 6; ++i) addr.val[i] = d.bleMac[5 - i];
+  if (ble_gap_ext_adv_set_addr(0, &addr)) return false;
+  messages.ble(ad, uint8_t(simBleCursor.cycles));
+  os_mbuf *data = ble_hs_mbuf_from_flat(ad, sizeof(ad)); if (!data) return false;
+  if (ble_gap_ext_adv_set_data(0, data) || ble_gap_ext_adv_start(0, 0, 0)) return false;
+  simBleCursor.sent(now, active); return true;
 }
 void stopTx(const String &reason) {
   bool wasActive = txEnabled || bleTxActive() || txWifi;
@@ -439,7 +445,8 @@ bool startSimulation(const lab::SimConfig &config) {
   if((config.wifi && !sendSimWifi(txStarted)) || (config.ble && !sendSimBle(txStarted))){
     ++simFailures;stopTx("模拟发射启动失败，已停止");return false;
   }
-  nextSimWifi=txStarted+lab::simSlotMs(simConfig,false);nextSimBle=txStarted+lab::simSlotMs(simConfig,true);
+  const uint16_t initActive=lab::simActiveCount(simConfig,0);
+  nextSimWifi=txStarted+lab::simSlotMs(simConfig,false,initActive);nextSimBle=txStarted+lab::simSlotMs(simConfig,true,initActive);
   updateStatusLed();
   Serial.printf("SIM started count=%u seed=%08lx WiFi=%d BLE5=%d duration=%u\n",config.count,(unsigned long)config.seed,config.wifi,config.ble,config.duration);
   return true;
@@ -463,12 +470,13 @@ void tickTx() {
   uint32_t now = millis();
   if (uint32_t(now - txStarted) >= uint32_t(txSimulation?simConfig.duration:txConfig.duration)*1000) { stopTx(); return; }
   if(txSimulation){
+    const uint16_t active=lab::simActiveCount(simConfig,uint32_t(now-txStarted));
     if(simConfig.wifi && int32_t(now-nextSimWifi)>=0){
-      nextSimWifi=now+lab::simSlotMs(simConfig,false);
+      nextSimWifi=now+lab::simSlotMs(simConfig,false,active);
       if(!sendSimWifi(now)){++simFailures;stopTx("模拟 Wi-Fi 发射失败，已结束测试");return;}
     }
     if(simConfig.ble && int32_t(now-nextSimBle)>=0){
-      nextSimBle=now+lab::simSlotMs(simConfig,true);
+      nextSimBle=now+lab::simSlotMs(simConfig,true,active);
       if(!sendSimBle(now)){++simFailures;stopTx("模拟 BLE 5 发射失败，已结束测试");return;}
     }
     txCycles=simConfig.wifi?simWifiCursor.cycles:simBleCursor.cycles;
@@ -688,7 +696,7 @@ void sendObservations() {
 void sendDiagnostics() {
   lastHttpAt=millis();server.client().setNoDelay(true);server.sendHeader("Cache-Control","no-store");
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);server.send(200,"application/json; charset=utf-8","");
-  server.sendContent(String("{\"version\":\"2.24\",\"capture\":")+captureSummary()+
+  server.sendContent(String("{\"version\":\"2.25\",\"capture\":")+captureSummary()+
     ",\"bleReports\":"+String(bleReports.load())+",\"bleExtendedReports\":"+String(bleExtendedReports.load())+
     ",\"wifiReports\":"+String(wifiReports.load())+",\"bleScanError\":"+String(bleScanError)+
     ",\"wifiScanError\":"+String(wifiScanError)+",\"fragmentDiscards\":"+String(fragments.discarded)+",\"fragmentTruncations\":"+String(fragments.truncated)+
@@ -728,7 +736,7 @@ void onPost(const char *path, WebServer::THandlerFunction handler) {
 }
 void configureWeb() {
   server.on("/api/health",HTTP_GET,[](){
-    sendJson(200,String("{\"version\":\"2.24\",\"uptimeMs\":")+String(millis())+
+    sendJson(200,String("{\"version\":\"2.25\",\"uptimeMs\":")+String(millis())+
       ",\"heap\":"+String(ESP.getFreeHeap())+",\"minHeap\":"+String(ESP.getMinFreeHeap())+
       ",\"largestBlock\":"+String(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT))+
       ",\"localOnlyDhcp\":"+(localOnlyDhcp?"true":"false")+",\"apDisconnects\":"+String(apDisconnects)+"}");
@@ -798,9 +806,9 @@ void configureWeb() {
     lab::SimConfig next=simConfig;double lat,lon,count,model;
     if(!lab::number(server.arg("lat").c_str(),-85,85,lat) ||
        !lab::number(server.arg("lon").c_str(),-180,180,lon) ||
-       !lab::number(server.arg("count").c_str(),1,100,count) || (count!=1 && count!=100) ||
+       !lab::number(server.arg("count").c_str(),1,100,count) || count!=floor(count) || !lab::validSimCount(uint16_t(count)) ||
        !lab::number(server.arg("model").c_str(),-1,lab::SimModelCount-1,model) || model!=floor(model)){
-      sendJson(400,"{\"error\":\"请填写有效的 WGS-84 中心坐标，数量只能为 1 或 100\"}");return;
+      sendJson(400,"{\"error\":\"请填写有效的 WGS-84 中心坐标，数量支持 1 / 10 / 20 / 50 / 100\"}");return;
     }
     next.centerLat=lat;next.centerLon=lon;next.count=uint16_t(count);next.model=int8_t(model);
     next.seed=esp_random();if(!next.seed)next.seed=1;
@@ -1044,7 +1052,7 @@ void probe(void *) {
 
 void setup() {
   Serial.begin(115200);initializeStatusLed();delay(600);
-  Serial.printf("\nRID Workbench 2.24 | flash=%u psram=%u reset=%d\n", ESP.getFlashChipSize(), ESP.getPsramSize(), int(esp_reset_reason()));
+  Serial.printf("\nRID Workbench 2.25 | flash=%u psram=%u reset=%d\n", ESP.getFlashChipSize(), ESP.getPsramSize(), int(esp_reset_reason()));
   pinMode(0, INPUT_PULLUP);
   rxQueue = xQueueCreate(48, sizeof(rid::Frame));
   if (!rxQueue) { Serial.println("FATAL: receive queue allocation failed"); return; }
@@ -1145,7 +1153,7 @@ void loop() {
       txEnabled, bleTxActive(), txWifi, (unsigned long)bleReports.load(), (unsigned long)wifiReports.load(), (unsigned long)bleExtendedReports.load(), (unsigned long)bleCodedReports.load(), (unsigned long)sweeps, wifiScanError, (unsigned long)wifiChannelMask.load());
     if (c == 'i') Serial.printf("SIM mode=%d wifiDevices=%u bleDevices=%u wifiFrames=%lu bleSlots=%lu wifiCycles=%lu bleCycles=%lu wifiCycleMs=%lu bleCycleMs=%lu failures=%lu\n",
       txSimulation,simWifiCursor.unique,simBleCursor.unique,(unsigned long)simWifiCursor.slots,(unsigned long)simBleCursor.slots,(unsigned long)simWifiCursor.cycles,(unsigned long)simBleCursor.cycles,(unsigned long)simWifiCursor.lastCycleMs,(unsigned long)simBleCursor.lastCycleMs,(unsigned long)simFailures);
-    if(c=='i')Serial.println(String("VERSION 2.24 catalog=")+rid::ModelCatalogVersion+" prefixes="+String(sizeof(rid::SerialModels)/sizeof(rid::SerialModels[0])));
+    if(c=='i')Serial.println(String("VERSION 2.25 catalog=")+rid::ModelCatalogVersion+" prefixes="+String(sizeof(rid::SerialModels)/sizeof(rid::SerialModels[0])));
     if(c=='i')Serial.println(String("RECEPTION ")+receptionProgress());
     if(c=='i')Serial.println(String("RADIO " )+radioSettingsJson());
     if(c=='i')Serial.printf("LED pin=%u mode=%s on=%d periodMs=2000\n",statusLedPin,lab::ledModeName(statusLed.mode),appliedLed.r || appliedLed.g);
