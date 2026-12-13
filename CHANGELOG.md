@@ -2,6 +2,27 @@
 
 本文件记录公开仓库的版本变化。设备本地构建与公开源码的差异会单独说明；自动化检查通过不等于外部接收器兼容性已经验证。
 
+## 2.23（实体板基线同步） — 2026-12-13
+
+### 硬件核验与基线对齐
+
+- 直接读取已连接的 ESP32-S3 N16R8 实体板：串口 `i` 回读确认版本为 `2.23`（型号库 `2026-10-26.2`，63 个前缀），`esptool verify-flash` 校验 `0x10000` 应用分区（2,158,752 字节）摘要与本地 `RID_Repair_2.23` 固件逐字节一致。
+- 经逐文件比对，除 `RID_Workbench/map_picker.h` 外，仓库内全部固件代码、测试脚本和电脑端源码均已与板内 `2.23` 固件一致；本次同步将仓库源码完全对齐到实体板当前运行的 `2.23` 基线。
+
+### 离线地图与搜索同步
+
+- 将 `RID_Workbench/map_picker.h` 同步为实体板内建版本（95 KB → 733 KB），补齐以下离线底图与交互能力：
+  - 新增 427 个中国城市（`RidChinaCities`）、1,531 条省界概览线（`RidChinaProvinceLines`）与 703 条国界概览线（`RidChinaBorderLines`）。
+  - 新增 1,870 个历史县城驻地（`RidHistoricalCountySeats`，`z >= 8` 显示）与 400 条历史地市界线（`RidHistoricalPrefectureLines`，`z >= 6` 显示），支持按缩放层级过滤及视口外要素裁剪。
+  - 新增离线优先地点搜索 `RidPlaceSearch.local()`：优先在内置城市和历史县城中匹配，本地未命中时才联网调用 Photon 接口；同步更新地图底部状态提示与数据署名说明。
+- 同步更新 `README.md`、`RID_Workbench/OFFLINE_MAP.md` 与 [2.23 发布说明](docs/releases/2.23.md)，保留历史区划概览免责及数据来源说明。
+
+### 验证
+
+- `sh tests/run_telemetry.sh` 通过（时钟回绕／校时、旧配置迁移、单机边界值及 4,848 个多机 BLE／Wi-Fi 载荷）。
+- `node --test tests/map_gestures.test.cjs` 8 项手势与瓦片回归检查全部通过，并验证离线城市／县城搜索 `RidPlaceSearch.local()` 匹配正常。
+- 本次同步未修改、擦除或重新烧录实体 ESP32，也不修改固件版本号字符串（仍为 `2.23`）。
+
 ## 2.23 — 2026-11-04
 
 ### 模拟遥测补全
