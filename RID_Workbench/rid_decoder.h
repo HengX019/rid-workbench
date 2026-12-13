@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <math.h>
 #include "tx_codec.h"
 #include "opendroneidcn.h"
 
@@ -10,8 +11,10 @@
 namespace rid {
 constexpr size_t MessageSize = 25;
 constexpr size_t MaxPayload = 256;
-// Protocol: 0 ASTM, 1 GB 46750. Transport: 0 legacy BLE, 1 BLE 5, 2 Beacon, 3 NAN.
+// Protocol: 0 ASTM, 1 GB 46750, 2 DJI DroneID.
+// Transport: 0 legacy BLE, 1 BLE 5, 2 Beacon, 3 NAN, 4 DJI Wi-Fi IE.
 constexpr size_t MaxDevices = 50;
+constexpr double DjiRadScale = 174532.92519943295; // (pi / 180) * 1e7
 struct Frame {
   uint8_t mac[6];
   uint8_t source; // 0 BLE, 1 Wi-Fi
@@ -22,7 +25,7 @@ struct Frame {
   uint8_t payload[MaxPayload];
 };
 // Keep each explicitly identified ground position and its own receive time/datum.
-// A takeoff point is never inferred from an operator or aircraft coordinate.
+// A takeoff or home point is never inferred from an operator or aircraft coordinate.
 struct GroundPosition {
   double lat = 0, lon = 0;
   uint32_t seen = 0;
@@ -31,23 +34,32 @@ struct GroundPosition {
 };
 struct Device {
   uint8_t mac[6], source, type, idType, protocol, transport, channel, phy, operatorLocationType;
+  uint8_t sourceMask = 0;    // bit 0: BLE, bit 1: Wi-Fi (3 => Wi-Fi + BLE)
+  uint8_t protocolMask = 0;  // bit 0: ASTM, bit 1: GB 46750, bit 2: DJI DroneID
+  uint8_t transportMask = 0; // bits 0..4 match Transport enum
+  uint8_t bleMac[6]{}, wifiMac[6]{};
+  bool hasBleMac = false, hasWifiMac = false;
+  uint32_t bleLastSeen = 0, wifiLastSeen = 0;
+  uint32_t blePackets = 0, wifiPackets = 0;
+  int8_t bleRssi = -127, wifiRssi = -127;
+  uint8_t wifiChannel = 0, blePhy = 0;
   DroneRIDData_t cn{};
-  bool hasGcsAltitude;
+  bool hasGcsAltitude = false;
   bool hasSpeed=false,hasHeading=false,hasVerticalSpeed=false,hasRelativeAltitude=false,hasPressureAltitude=false;
   float speed=0,heading=0,verticalSpeed=0,relativeAltitude=0,pressureAltitude=0;
   uint8_t flightStatus=0,cnVersion=0;
   uint32_t cnPackets=0;
-  int8_t rssi;
-  uint32_t lastSeen, packets, locationSeen, systemSeen;
-  char uasId[41], operatorId[21];
+  int8_t rssi = -127;
+  uint32_t lastSeen = 0, packets = 0, locationSeen = 0, systemSeen = 0;
+  char uasId[41]{}, operatorId[21]{};
   char selfDescription[24]{};
   uint8_t uaType=0,selfDescriptionType=0;
   uint8_t messageMask=0;uint32_t messageCounts[6]{};
   bool uaTypeReceived=false,selfIdReceived=false;
-  double lat, lon, opLat, opLon;
-  GroundPosition operatorPosition{}, takeoffPosition{};
-  float altitude;
-  bool hasLocation, hasAltitude, hasOperatorLocation, locationReceived, systemReceived;
+  double lat = 0, lon = 0, opLat = 0, opLon = 0;
+  GroundPosition operatorPosition{}, takeoffPosition{}, homePosition{};
+  float altitude = 0;
+  bool hasLocation = false, hasAltitude = false, hasOperatorLocation = false, locationReceived = false, systemReceived = false;
 };
 inline void groundPosition(Device &d, uint8_t type, double lat, double lon,
                            bool valid, uint32_t now, uint8_t crs) {
@@ -56,8 +68,20 @@ inline void groundPosition(Device &d, uint8_t type, double lat, double lon,
   p.lat = lat; p.lon = lon; p.valid = valid; p.received = true;
   p.seen = now; p.coordSystem = crs;
 }
+inline void homePosition(Device &d, double lat, double lon,
+                         bool valid, uint32_t now, uint8_t crs) {
+  d.homePosition.lat = lat; d.homePosition.lon = lon;
+  d.homePosition.valid = valid; d.homePosition.received = true;
+  d.homePosition.seen = now; d.homePosition.coordSystem = crs;
+}
 inline uint16_t u16(const uint8_t *p) {
   return uint16_t(p[0]) | (uint16_t(p[1]) << 8);
+}
+inline int16_t i16(const uint8_t *p) {
+  uint16_t raw = u16(p);
+  int16_t out;
+  memcpy(&out, &raw, sizeof(out));
+  return out;
 }
 inline int32_t i32(const uint8_t *p) {
   uint32_t raw = uint32_t(p[0]) | (uint32_t(p[1]) << 8) |
@@ -205,23 +229,288 @@ inline void decode(Device &d, const uint8_t *m, uint32_t now) {
                    d.hasOperatorLocation, now, 0);
   } else if (d.type == 5) textId(d.operatorId, m + 2);
 }
+inline bool djiCoordValid(int32_t rawLat, int32_t rawLon, double &lat, double &lon) {
+  lat = double(rawLat) / DjiRadScale;
+  lon = double(rawLon) / DjiRadScale;
+  return isfinite(lat) && isfinite(lon) &&
+         fabs(lat) <= 90.0 && fabs(lon) <= 180.0 &&
+         (fabs(lat) > 1e-5 || fabs(lon) > 1e-5);
+}
+inline bool validDjiDroneId(const uint8_t *p, size_t n) {
+  if (!p || n < 53 || n > MaxPayload) return false;
+  const uint8_t ver = p[0];
+  if (ver == 1) { if (n < 53) return false; }
+  else if (ver == 2) { if (n < 65) return false; }
+  else return false;
+  // Serial number is 16 bytes at p[5..20], ASCII null-padded; require >= 4 printable chars.
+  size_t len = 0;
+  while (len < 16 && p[5 + len] != 0) {
+    const uint8_t c = p[5 + len];
+    if (c < 0x20 || c > 0x7E) return false;
+    ++len;
+  }
+  return len >= 4;
+}
+inline void decodeDjiDroneId(Device &d, const Frame &f) {
+  const uint8_t *p = f.payload;
+  const uint8_t ver = p[0];
+  const uint16_t stateInfo = u16(p + 3);
+  d.type = 254;
+  d.idType = 1;
+  size_t snLen = 0;
+  while (snLen < 16 && p[5 + snLen] != 0) ++snLen;
+  while (snLen > 0 && p[5 + snLen - 1] == ' ') --snLen;
+  memcpy(d.uasId, p + 5, snLen);
+  d.uasId[snLen] = 0;
+
+  double lat = 0, lon = 0;
+  const int32_t rawLon = i32(p + 21), rawLat = i32(p + 25);
+  d.locationReceived = true;
+  d.locationSeen = f.received;
+  if (djiCoordValid(rawLat, rawLon, lat, lon)) {
+    d.hasLocation = true;
+    d.lat = lat;
+    d.lon = lon;
+  }
+  d.flightStatus = (stateInfo & 0x0020u) ? 2 : 1;
+
+  if (ver == 1) {
+    const float altM = float(i16(p + 29)) * 0.1f;
+    const float hgtM = float(i16(p + 31)) * 0.1f;
+    d.hasAltitude = (stateInfo & 0x0080u) != 0;
+    d.altitude = altM;
+    d.hasRelativeAltitude = (stateInfo & 0x0100u) != 0;
+    d.relativeAltitude = hgtM;
+    const float vn = float(i16(p + 33)) * 0.01f;
+    const float ve = float(i16(p + 35)) * 0.01f;
+    const float vu = float(i16(p + 37)) * 0.01f;
+    d.hasSpeed = true; d.speed = hypotf(vn, ve);
+    d.hasVerticalSpeed = true; d.verticalSpeed = vu;
+    float yaw = float(i16(p + 43)) * 0.01f;
+    yaw = fmodf(yaw, 360.0f); if (yaw < 0.0f) yaw += 360.0f;
+    d.hasHeading = true; d.heading = yaw;
+    double hLat = 0, hLon = 0;
+    if (djiCoordValid(i32(p + 49), i32(p + 45), hLat, hLon)) {
+      homePosition(d, hLat, hLon, true, f.received, 0);
+      d.systemReceived = true; d.systemSeen = f.received;
+    }
+  } else if (ver == 2) {
+    const float hgtM = float(i16(p + 29)) * 0.1f;
+    const float altM = float(i16(p + 31)) * 0.1f;
+    d.hasRelativeAltitude = (stateInfo & 0x0100u) != 0;
+    d.relativeAltitude = hgtM;
+    d.hasAltitude = (stateInfo & 0x0080u) != 0;
+    d.altitude = altM;
+    const float vn = float(i16(p + 33)) * 0.01f;
+    const float ve = float(i16(p + 35)) * 0.01f;
+    const float vu = float(i16(p + 37)) * 0.01f;
+    d.hasSpeed = true; d.speed = hypotf(vn, ve);
+    d.hasVerticalSpeed = true; d.verticalSpeed = vu;
+    float yaw = float(i16(p + 39)) * 0.01f;
+    yaw = fmodf(yaw, 360.0f); if (yaw < 0.0f) yaw += 360.0f;
+    d.hasHeading = true; d.heading = yaw;
+    double aLat = 0, aLon = 0;
+    if (djiCoordValid(i32(p + 49), i32(p + 53), aLat, aLon)) {
+      d.hasOperatorLocation = true; d.opLat = aLat; d.opLon = aLon;
+      groundPosition(d, 1, aLat, aLon, true, f.received, 0);
+      d.systemReceived = true; d.systemSeen = f.received;
+    }
+    double hLat = 0, hLon = 0;
+    if (djiCoordValid(i32(p + 61), i32(p + 57), hLat, hLon)) {
+      homePosition(d, hLat, hLon, true, f.received, 0);
+      d.systemReceived = true; d.systemSeen = f.received;
+    }
+  }
+}
+inline void mergeGround(GroundPosition &dst, const GroundPosition &src) {
+  if (!src.received) return;
+  if (!dst.received || (src.valid && (!dst.valid || int32_t(src.seen - dst.seen) >= 0)) ||
+      (!dst.valid && int32_t(src.seen - dst.seen) >= 0)) {
+    dst = src;
+  }
+}
+inline bool matchesMac(const Device &d, const uint8_t mac[6]) {
+  return memcmp(d.mac, mac, 6) == 0 ||
+         (d.hasBleMac && memcmp(d.bleMac, mac, 6) == 0) ||
+         (d.hasWifiMac && memcmp(d.wifiMac, mac, 6) == 0);
+}
+inline void updateEffectiveRssi(Device &d) {
+  if ((d.sourceMask & 3u) == 3u) d.rssi = d.wifiRssi >= d.bleRssi ? d.wifiRssi : d.bleRssi;
+  else if (d.sourceMask & 2u) d.rssi = d.wifiRssi;
+  else if (d.sourceMask & 1u) d.rssi = d.bleRssi;
+}
+inline void mergeDevice(Device &dst, const Device &src) {
+  if (src.sourceMask & 1u) {
+    if (!(dst.sourceMask & 1u) || int32_t(src.bleLastSeen - dst.bleLastSeen) >= 0) {
+      dst.bleLastSeen = src.bleLastSeen;
+      dst.bleRssi = src.bleRssi;
+      dst.blePhy = src.blePhy;
+      if (src.hasBleMac) { memcpy(dst.bleMac, src.bleMac, 6); dst.hasBleMac = true; }
+    }
+    dst.blePackets += src.blePackets;
+  }
+  if (src.sourceMask & 2u) {
+    if (!(dst.sourceMask & 2u) || int32_t(src.wifiLastSeen - dst.wifiLastSeen) >= 0) {
+      dst.wifiLastSeen = src.wifiLastSeen;
+      dst.wifiRssi = src.wifiRssi;
+      dst.wifiChannel = src.wifiChannel;
+      if (src.hasWifiMac) { memcpy(dst.wifiMac, src.wifiMac, 6); dst.hasWifiMac = true; }
+    }
+    dst.wifiPackets += src.wifiPackets;
+  }
+  dst.sourceMask |= src.sourceMask;
+  dst.protocolMask |= src.protocolMask;
+  dst.transportMask |= src.transportMask;
+  dst.packets += src.packets;
+  if (int32_t(src.lastSeen - dst.lastSeen) >= 0) {
+    dst.lastSeen = src.lastSeen;
+    dst.source = src.source;
+    dst.transport = src.transport;
+    if (src.channel) dst.channel = src.channel;
+    if (src.phy) dst.phy = src.phy;
+    if (src.type != 0 || !dst.type) dst.type = src.type;
+  }
+  if ((dst.protocolMask & 2u) != 0) dst.protocol = 1;
+  else if ((dst.protocolMask & 1u) != 0) dst.protocol = 0;
+  else if ((dst.protocolMask & 4u) != 0) dst.protocol = 2;
+  updateEffectiveRssi(dst);
+
+  // Identity merge: prefer serial number (idType == 1) when available.
+  if (src.uasId[0]) {
+    if (!dst.uasId[0] || (src.idType == 1 && dst.idType != 1) ||
+        (src.idType == 1 && dst.idType == 1 && strlen(src.uasId) > strlen(dst.uasId))) {
+      memcpy(dst.uasId, src.uasId, sizeof(dst.uasId));
+      dst.idType = src.idType;
+    }
+  }
+  if (src.operatorId[0]) memcpy(dst.operatorId, src.operatorId, sizeof(dst.operatorId));
+  if (src.uaTypeReceived) { dst.uaType = src.uaType; dst.uaTypeReceived = true; }
+  if (src.selfIdReceived && src.selfDescription[0]) {
+    dst.selfIdReceived = true;
+    dst.selfDescriptionType = src.selfDescriptionType;
+    memcpy(dst.selfDescription, src.selfDescription, sizeof(dst.selfDescription));
+  }
+  dst.messageMask |= src.messageMask;
+  for (size_t i = 0; i < 6; ++i) dst.messageCounts[i] += src.messageCounts[i];
+
+  if (src.cnPackets) {
+    dst.cn = src.cn;
+    dst.cnVersion = src.cnVersion;
+    dst.cnPackets += src.cnPackets;
+    if (src.hasGcsAltitude) dst.hasGcsAltitude = true;
+  }
+  if (src.locationReceived) {
+    const bool newer = !dst.locationReceived || int32_t(src.locationSeen - dst.locationSeen) >= 0;
+    dst.locationReceived = true;
+    if (newer) dst.locationSeen = src.locationSeen;
+    if (src.hasLocation && (!dst.hasLocation || newer)) {
+      dst.hasLocation = true; dst.lat = src.lat; dst.lon = src.lon;
+    }
+    if (src.hasAltitude && (!dst.hasAltitude || newer)) { dst.hasAltitude = true; dst.altitude = src.altitude; }
+    if (src.hasSpeed && (!dst.hasSpeed || newer)) { dst.hasSpeed = true; dst.speed = src.speed; }
+    if (src.hasHeading && (!dst.hasHeading || newer)) { dst.hasHeading = true; dst.heading = src.heading; }
+    if (src.hasVerticalSpeed && (!dst.hasVerticalSpeed || newer)) { dst.hasVerticalSpeed = true; dst.verticalSpeed = src.verticalSpeed; }
+    if (src.hasRelativeAltitude && (!dst.hasRelativeAltitude || newer)) { dst.hasRelativeAltitude = true; dst.relativeAltitude = src.relativeAltitude; }
+    if (src.hasPressureAltitude && (!dst.hasPressureAltitude || newer)) { dst.hasPressureAltitude = true; dst.pressureAltitude = src.pressureAltitude; }
+    if (src.flightStatus && (!dst.flightStatus || newer)) dst.flightStatus = src.flightStatus;
+  }
+  if (src.systemReceived) {
+    const bool newer = !dst.systemReceived || int32_t(src.systemSeen - dst.systemSeen) >= 0;
+    dst.systemReceived = true;
+    if (newer) { dst.systemSeen = src.systemSeen; dst.operatorLocationType = src.operatorLocationType; }
+    if (src.hasOperatorLocation && (!dst.hasOperatorLocation || newer)) {
+      dst.hasOperatorLocation = true; dst.opLat = src.opLat; dst.opLon = src.opLon;
+    }
+  }
+  mergeGround(dst.operatorPosition, src.operatorPosition);
+  mergeGround(dst.takeoffPosition, src.takeoffPosition);
+  mergeGround(dst.homePosition, src.homePosition);
+}
 struct Table {
   Device devices[MaxDevices]{};
   size_t count = 0;
   uint32_t packets = 0;
   void clear() { count = 0; packets = 0; }
   void expire(uint32_t now) {
-    for (size_t i = 0; i < count;)
-      if (uint32_t(now - devices[i].lastSeen) >= 60000) devices[i] = devices[--count];
-      else ++i;
+    for (size_t i = 0; i < count;) {
+      Device &d = devices[i];
+      if ((d.sourceMask & 1u) && uint32_t(now - d.bleLastSeen) >= 60000) {
+        d.sourceMask &= ~1u;
+        d.transportMask &= ~0x03u;
+      }
+      if ((d.sourceMask & 2u) && uint32_t(now - d.wifiLastSeen) >= 60000) {
+        d.sourceMask &= ~2u;
+        d.transportMask &= ~0x1Cu;
+      }
+      if (uint32_t(now - d.lastSeen) >= 60000 || d.sourceMask == 0) {
+        devices[i] = devices[--count];
+      } else {
+        if ((d.sourceMask & 3u) == 1u) d.source = 0;
+        else if ((d.sourceMask & 3u) == 2u) d.source = 1;
+        updateEffectiveRssi(d);
+        ++i;
+      }
+    }
   }
   bool accept(const Frame &f) {
     DroneRIDData_t cn{};
-    if (f.length > MaxPayload || f.protocol > 1 ||
-        (f.protocol ? !validCn(f.payload,f.length,cn) : !validPayload(f.payload,f.length))) return false;
+    if (f.length > MaxPayload || f.protocol > 2) return false;
+    if (f.protocol == 0 && !validPayload(f.payload, f.length)) return false;
+    if (f.protocol == 1 && !validCn(f.payload, f.length, cn)) return false;
+    if (f.protocol == 2 && !validDjiDroneId(f.payload, f.length)) return false;
+
+    Device incoming{};
+    memcpy(incoming.mac, f.mac, 6);
+    incoming.source = f.source;
+    incoming.protocol = f.protocol;
+    incoming.transport = f.transport;
+    incoming.channel = f.channel;
+    incoming.phy = f.phy;
+    incoming.rssi = f.rssi;
+    incoming.lastSeen = f.received;
+    incoming.packets = 1;
+    incoming.sourceMask = f.source ? 2u : 1u;
+    incoming.protocolMask = uint8_t(1u << f.protocol);
+    if (f.transport < 8) incoming.transportMask = uint8_t(1u << f.transport);
+    if (f.source) {
+      memcpy(incoming.wifiMac, f.mac, 6); incoming.hasWifiMac = true;
+      incoming.wifiLastSeen = f.received; incoming.wifiPackets = 1;
+      incoming.wifiRssi = f.rssi; incoming.wifiChannel = f.channel;
+    } else {
+      memcpy(incoming.bleMac, f.mac, 6); incoming.hasBleMac = true;
+      incoming.bleLastSeen = f.received; incoming.blePackets = 1;
+      incoming.bleRssi = f.rssi; incoming.blePhy = f.phy;
+    }
+
+    if (f.protocol == 1) decodeCn(incoming, f, cn);
+    else if (f.protocol == 2) decodeDjiDroneId(incoming, f);
+    else if ((f.payload[0] >> 4) == 15) {
+      for (uint8_t i = 0; i < f.payload[2]; ++i)
+        decode(incoming, f.payload + 3 + size_t(i) * MessageSize, f.received);
+      incoming.type = 15;
+    } else decode(incoming, f.payload, f.received);
+
+    // Match by unified aircraft identity (UAS ID / SN -> GB UIN -> MAC).
     size_t index = count;
-    for (size_t i = 0; i < count; ++i)
-      if (devices[i].source == f.source && devices[i].protocol == f.protocol && memcmp(devices[i].mac, f.mac, 6) == 0) { index = i; break; }
+    if (incoming.uasId[0]) {
+      for (size_t i = 0; i < count; ++i)
+        if (devices[i].uasId[0] && strcmp(devices[i].uasId, incoming.uasId) == 0) { index = i; break; }
+    }
+    if (index == count && incoming.cn.uin[0]) {
+      for (size_t i = 0; i < count; ++i)
+        if (devices[i].cn.uin[0] && strcmp(devices[i].cn.uin, incoming.cn.uin) == 0) { index = i; break; }
+    }
+    if (index == count) {
+      for (size_t i = 0; i < count; ++i) {
+        if (matchesMac(devices[i], f.mac) &&
+            (!incoming.uasId[0] || !devices[i].uasId[0] || strcmp(devices[i].uasId, incoming.uasId) == 0)) {
+          index = i;
+          break;
+        }
+      }
+    }
+
+    ++packets; // count received transport packets, not submessages
     if (index == count) {
       if (count < MaxDevices) ++count;
       else {
@@ -230,21 +519,29 @@ struct Table {
           if (uint32_t(f.received - devices[i].lastSeen) >
               uint32_t(f.received - devices[index].lastSeen)) index = i;
       }
-      devices[index] = Device{};
-      memcpy(devices[index].mac, f.mac, 6);
-      devices[index].source = f.source;
-      devices[index].protocol = f.protocol;
+      devices[index] = incoming;
+      return true;
     }
-    Device &d = devices[index];
-    d.transport=f.transport; d.channel=f.channel; d.phy=f.phy;
-    d.rssi = f.rssi;
-    d.lastSeen = f.received;
-    ++d.packets; ++packets; // count received transport packets, not submessages
-    if (f.protocol) decodeCn(d,f,cn);
-    else if ((f.payload[0] >> 4) == 15) {
-      for (uint8_t i = 0; i < f.payload[2]; ++i) decode(d, f.payload + 3 + size_t(i) * MessageSize, f.received);
-      d.type = 15;
-    } else decode(d, f.payload, f.received);
+
+    mergeDevice(devices[index], incoming);
+
+    // Coalesce any earlier MAC-only orphan entry now that this aircraft's ID is known.
+    if (devices[index].uasId[0]) {
+      for (size_t i = 0; i < count;) {
+        if (i != index &&
+            ((!devices[i].uasId[0] && matchesMac(devices[i], f.mac)) ||
+             (devices[i].uasId[0] && strcmp(devices[i].uasId, devices[index].uasId) == 0))) {
+          mergeDevice(devices[index], devices[i]);
+          const size_t last = --count;
+          if (i != last) {
+            devices[i] = devices[last];
+            if (index == last) index = i;
+          }
+          continue;
+        }
+        ++i;
+      }
+    }
     return true;
   }
 };

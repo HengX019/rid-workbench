@@ -15,10 +15,29 @@ constexpr ModelName MainlandModels[]={
  {"neo","djineo"},{"neo2","djineo2"},
  {"flip","djiflip"},{"avata2","djiavata2"},
  {"mavic3pro","djimavic3pro"},{"mini3pro","djimini3pro"},
- {"evolite","autelevolite"},{"evoiipro","autelevoiipro"},
+ {"evolite","autelevolite"},{"evoiipro","autelevoiipro"},{"evomax","autelevomax"},
+ {"xagp100pro","xagp100pro"},{"xagp100","xagp100"},{"xagp150","xagp150"},{"xagp60","xagp60"},
+ {"fimix8tele","fimix8tele"},{"potensicatom2","potensicatom2"},
  {"avata360","djiavata360"},{"mavic3","djimavic3"},
  {"mavic3classic","djimavic3classic"},{"air2s","djiair2s"},{"avata","djiavata"},
  {"mavic3cine","djimavic3cine"},{"mavic3procine","djimavic3procine"},{"mini3","djimini3"}
+};
+// Receive-only domestic SN prefix extensions (e.g. Autel, XAG, FIMI, Potensic, regional variants).
+// Kept separate from SerialModels so transmitter simulation never generates non-mainland consumer lines.
+constexpr SerialModel DomesticReceiveModels[]={
+ {"1748FEV5LTE","evolite","","AUTEL-CN",""},
+ {"1748FEV2HL","evoiipro","V3","AUTEL-CN",""},
+ {"1748FEV3HMA","evomax","","AUTEL-CN",""},
+ {"1863FPEG8219","xagp100pro","","XAG-CN",""},
+ {"1863FPEG8218","xagp100","","XAG-CN",""},
+ {"1863F251","xagp150","","XAG-CN",""},
+ {"1863F242","xagp60","","XAG-CN",""},
+ {"1971F4A19","fimix8tele","","FIMI-CN",""},
+ {"1910F141Y50E","potensicatom2","","POTENSIC-CN",""},
+ {"1581F987","air3s","Vehicle","DJI-CN",""},
+ {"1581FANL","mini5pro","Enhanced","DJI-CN",""},
+ {"1581F6YQ","mini2se","","DJI-CN",""},
+ {"1581F9HY","matrice4e","BD","DJI-CN",""}
 };
 inline const char *declaredModelName(const char *text){
  if(!strcmp(text,"影翎A1")||!strcmp(text,"影翎 A1")||!strcmp(text,"影翎Antigravity A1")||!strcmp(text,"影翎 Antigravity A1"))return "antigravitya1";
@@ -41,9 +60,11 @@ inline const char *declaredModelName(const char *text){
 inline const SerialModel *serialModel(const Device &d){
  // ASTM registration/session IDs are not aircraft factory serials. GB field
  // 001 is the product identity. Never match only the four-character model code.
- if((!d.protocol && d.idType!=1) || strlen(d.uasId)!=20)return nullptr;
+ const bool hasGb = (d.protocolMask & 2u) != 0 || d.protocol == 1;
+ if((!hasGb && d.idType!=1) || strlen(d.uasId)!=20)return nullptr;
  for(size_t i=0;i<20;++i){const char c=d.uasId[i];if(!((c>='0'&&c<='9')||(c>='A'&&c<='Z')))return nullptr;}
- for(const auto &entry:SerialModels)if(!strncmp(d.uasId,entry.prefix,8))return &entry;
+ for(const auto &entry:SerialModels)if(!strncmp(d.uasId,entry.prefix,strlen(entry.prefix)))return &entry;
+ for(const auto &entry:DomesticReceiveModels)if(!strncmp(d.uasId,entry.prefix,strlen(entry.prefix)))return &entry;
  return nullptr;
 }
 struct ProductCode {bool valid=false;char manufacturer[5]{},model[5]{},serial[13]{};};
@@ -51,7 +72,8 @@ inline ProductCode productCode(const Device &d){
  ProductCode out;
  // GB field 001 identifies the GB/T 41300 product code. A legacy serial or
  // an ASTM Basic ID has no guaranteed domestic 4+4+12 semantics.
- if(!d.protocol || strlen(d.uasId)!=20)return out;
+ const bool hasGb = (d.protocolMask & 2u) != 0 || d.protocol == 1;
+ if(!hasGb || strlen(d.uasId)!=20)return out;
  for(size_t i=0;i<20;++i){const char c=d.uasId[i];if(!((c>='0'&&c<='9')||(c>='A'&&c<='Z'&&c!='I'&&c!='O')))return out;}
  memcpy(out.manufacturer,d.uasId,4);memcpy(out.model,d.uasId+4,4);memcpy(out.serial,d.uasId+8,12);out.valid=true;return out;
 }

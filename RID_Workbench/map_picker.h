@@ -5,7 +5,18 @@ window.RidMapMath={
   wrap(lon){return ((lon+180)%360+360)%360-180;},
   project(lat,lon,z){const s=256*2**z,p=Math.max(-89.9,Math.min(89.9,lat))*Math.PI/180;return [(lon+180)/360*s,(1-Math.asinh(Math.tan(p))/Math.PI)/2*s];},
   unproject(x,y,z){const s=256*2**z;return [Math.atan(Math.sinh(Math.PI*(1-2*y/s)))*180/Math.PI,this.wrap(x/s*360-180)];},
-  destination(lat,lon,m,b){const p=lat*Math.PI/180,l=lon*Math.PI/180,a=m/6378137,q=Math.asin(Math.sin(p)*Math.cos(a)+Math.cos(p)*Math.sin(a)*Math.cos(b));return [q*180/Math.PI,this.wrap((l+Math.atan2(Math.sin(b)*Math.sin(a)*Math.cos(p),Math.cos(a)-Math.sin(p)*Math.sin(q)))*180/Math.PI)];}
+  destination(lat,lon,m,b){const p=lat*Math.PI/180,l=lon*Math.PI/180,a=m/6378137,q=Math.asin(Math.sin(p)*Math.cos(a)+Math.cos(p)*Math.sin(a)*Math.cos(b));return [q*180/Math.PI,this.wrap((l+Math.atan2(Math.sin(b)*Math.sin(a)*Math.cos(p),Math.cos(a)-Math.sin(p)*Math.sin(q)))*180/Math.PI)];},
+  distanceM(a1,o1,a2,o2){const r=Math.PI/180,da=(a2-a1)*r,do_=(o2-o1)*r,s=Math.sin(da/2)**2+Math.cos(a1*r)*Math.cos(a2*r)*Math.sin(do_/2)**2;return 6378137*2*Math.atan2(Math.sqrt(s),Math.sqrt(Math.max(0,1-s)));},
+  inChina(lat,lon){return lon>=72.004&&lon<=137.8347&&lat>=0.8293&&lat<=55.8271;},
+  gcjDelta(lat,lon){
+    const pi=Math.PI,a=6378245.0,ee=0.00669342162296594323,x=lon-105,y=lat-35;
+    let dLat=-100+2*x+3*y+0.2*y*y+0.1*x*y+0.2*Math.sqrt(Math.abs(x))+(20*Math.sin(6*x*pi)+20*Math.sin(2*x*pi))*2/3+(20*Math.sin(y*pi)+40*Math.sin(y/3*pi))*2/3+(160*Math.sin(y/12*pi)+320*Math.sin(y*pi/30))*2/3;
+    let dLon=300+x+2*y+0.1*x*x+0.1*x*y+0.1*Math.sqrt(Math.abs(x))+(20*Math.sin(6*x*pi)+20*Math.sin(2*x*pi))*2/3+(20*Math.sin(x*pi)+40*Math.sin(x/3*pi))*2/3+(150*Math.sin(x/12*pi)+300*Math.sin(x/30*pi))*2/3;
+    const rad=lat/180*pi;let magic=Math.sin(rad);magic=1-ee*magic*magic;const sq=Math.sqrt(magic);
+    return [(dLat*180)/((a*(1-ee))/(magic*sq)*pi),(dLon*180)/(a/sq*Math.cos(rad)*pi)];
+  },
+  wgsToGcj(lat,lon){if(!this.inChina(lat,lon))return [lat,lon];const d=this.gcjDelta(lat,lon);return [lat+d[0],this.wrap(lon+d[1])];},
+  gcjToWgs(lat,lon){if(!this.inChina(lat,lon))return [lat,lon];const d=this.gcjDelta(lat,lon);return [lat-d[0],this.wrap(lon-d[1])];}
 };
 // The browser calls these HTTPS services directly so they see the visitor's
 // Internet exit IP, not an ESP32 DHCP client address or the build computer IP.
@@ -14,16 +25,16 @@ window.RidIpLocation={
  pending:null,inFlight:false,
  parse(data){
   if(!data || data.success===false || data.error)throw Error('IP lookup failed');
-  const lat=data.latitude,lon=data.longitude;
-  if(typeof lat!=='number'||typeof lon!=='number'||!Number.isFinite(lat)||!Number.isFinite(lon)||Math.abs(lat)>85||Math.abs(lon)>180)throw Error('Invalid IP location');
-  const parts=[data.city,data.region,data.country_name||data.country].filter(v=>typeof v==='string'&&v.trim()).map(v=>v.trim().slice(0,80));
-  return {lat,lon,label:[...new Set(parts)].join(' · ')};
+  const lat=Number(data.latitude),lon=Number(data.longitude);
+  if(!Number.isFinite(lat)||!Number.isFinite(lon)||Math.abs(lat)>85||Math.abs(lon)>180)throw Error('Invalid IP location');
+  const parts=[data.city,data.region||data.region_name,data.country_name||data.country].filter(v=>typeof v==='string'&&v.trim()).map(v=>v.trim().slice(0,80));
+  return {lat,lon,city:typeof data.city==='string'?data.city.trim():'',region:typeof data.region==='string'?data.region.trim():'',label:[...new Set(parts)].join(' · ')};
  },
  lookup(force=false){
   if(this.pending&&(!force||this.inFlight))return this.pending;
   this.inFlight=true;
   this.pending=(async()=>{
-   for(const endpoint of ['https://api.ip.sb/geoip','https://ipapi.co/json/']){
+   for(const endpoint of ['https://api.ip.sb/geoip','https://ipwho.is/','https://ipapi.co/json/']){
     const control=new AbortController(),timer=setTimeout(()=>control.abort(),4000);
     try{const response=await fetch(endpoint,{signal:control.signal,mode:'cors',credentials:'omit',referrerPolicy:'no-referrer'});if(!response.ok)throw Error('IP service HTTP '+response.status);return this.parse(await response.json());}
     catch(error){console.debug('IP location unavailable',new URL(endpoint).hostname,error.name,error.message);}finally{clearTimeout(timer);}
@@ -54,10 +65,42 @@ window.RidOfflineTiles={
 };
 
 window.createRidMap=function(canvas,onSelect,options={}){
- const M=RidMapMath,ctx=canvas.getContext('2d'),pointers=new Map(),nativeTouch='ontouchstart' in window;let lat=31.23,lon=121.47,viewLat=lat,viewLon=lon,z=6,items=[],online=false,disabled=false,drag=null,pinch=null,cache=new Map(),offlineCache=new Map(),tileError=false,scheduled=false,provider=0,attempt=0,loadedTiles=0,ipLocation=null,viewClaimed=false;
- const status=options.status||document.getElementById('mapStatus');let radius=options.radius===undefined?10000:options.radius,selected=options.selected!==false;
+ const M=RidMapMath,ctx=canvas.getContext('2d'),pointers=new Map(),nativeTouch='ontouchstart' in window;
+ const radar=options.mode==='radar',defaultLayer=options.layer||'osm',compact=!!options.compact,maxZ=radar?18:17;
+ let lat=31.23,lon=121.47,viewLat=lat,viewLon=lon,z=options.zoom||(radar?11:6),items=[],online=!!options.online,disabled=false,drag=null,pinch=null,cache=new Map(),offlineCache=new Map(),tileError=false,scheduled=false,layer=defaultLayer,attempt=0,loadedTiles=0,ipLocation=null,viewClaimed=false,selectedId=null,lastOfflineHit=false;
+ const status=options.status||document.getElementById('mapStatus');let radius=options.radius===undefined?(radar?0:10000):options.radius,selected=options.selected!==undefined?!!options.selected:!radar;
+ function isGcjLayer(name){return name==='gaode-street'||name==='gaode-sat';}
+ function useGcj(){return online&&isGcjLayer(layer)&&!lastOfflineHit;}
+ function disp(a,b){return useGcj()?M.wgsToGcj(a,b):[a,b];}
+ function tileUrls(name,tz,tx,ty){
+  const s=((tx+ty)%4+4)%4+1;
+  if(name==='gaode-street')return ['https://webrd0'+s+'.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x='+tx+'&y='+ty+'&z='+tz];
+  if(name==='gaode-sat')return ['https://webst0'+s+'.is.autonavi.com/appmaptile?style=6&x='+tx+'&y='+ty+'&z='+tz,'https://webst0'+s+'.is.autonavi.com/appmaptile?style=8&x='+tx+'&y='+ty+'&z='+tz];
+  if(name==='esri')return ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/'+tz+'/'+ty+'/'+tx];
+  return ['https://tile.openstreetmap.org/'+tz+'/'+tx+'/'+ty+'.png'];
+ }
  function queue(){if(!scheduled){scheduled=true;requestAnimationFrame(()=>{scheduled=false;draw();});}}
- function point(a,b,w,h){const c=M.project(viewLat,viewLon,z),p=M.project(a,b,z),world=256*2**z;let dx=p[0]-c[0];dx-=Math.round(dx/world)*world;return [w/2+dx,h/2+p[1]-c[1]];}
+ function point(a,b,w,h){const vc=disp(viewLat,viewLon),pc=disp(a,b),c=M.project(vc[0],vc[1],z),p=M.project(pc[0],pc[1],z),world=256*2**z;let dx=p[0]-c[0];dx-=Math.round(dx/world)*world;return [w/2+dx,h/2+p[1]-c[1]];}
+ function drawPin(px,py,color,text,shape='circle'){
+  ctx.save();
+  if(shape==='diamond'){
+   ctx.beginPath();ctx.moveTo(px,py-7);ctx.lineTo(px+6,py);ctx.lineTo(px,py+7);ctx.lineTo(px-6,py);ctx.closePath();
+   ctx.fillStyle=color;ctx.fill();ctx.strokeStyle='#fff';ctx.lineWidth=2;ctx.stroke();
+  }else if(shape==='home'){
+   ctx.beginPath();ctx.moveTo(px,py-8);ctx.lineTo(px+7,py-1);ctx.lineTo(px+5,py-1);ctx.lineTo(px+5,py+6);ctx.lineTo(px-5,py+6);ctx.lineTo(px-5,py-1);ctx.lineTo(px-7,py-1);ctx.closePath();
+   ctx.fillStyle=color;ctx.fill();ctx.strokeStyle='#fff';ctx.lineWidth=1.8;ctx.stroke();
+  }else{
+   ctx.beginPath();ctx.arc(px,py,6,0,2*Math.PI);ctx.fillStyle=color;ctx.fill();ctx.strokeStyle='#fff';ctx.lineWidth=2;ctx.stroke();
+  }
+  if(text){
+   ctx.font='bold 11px -apple-system,sans-serif';
+   const tw=ctx.measureText(text).width+10,bx=px+10,by=py-10;
+   ctx.fillStyle='#ffffffeb';ctx.strokeStyle=color;ctx.lineWidth=1.2;
+   ctx.beginPath();ctx.rect(bx,by,tw,19);ctx.fill();ctx.stroke();
+   ctx.fillStyle=color;ctx.fillText(text,bx+5,by+13);
+  }
+  ctx.restore();
+ }
  function draw(){const rect=canvas.getBoundingClientRect(),w=rect.width,h=rect.height;if(!w||!h)return;const d=Math.min(2,devicePixelRatio||1);canvas.width=Math.round(w*d);canvas.height=Math.round(h*d);ctx.setTransform(d,0,0,d,0,0);ctx.fillStyle='#edf3f3';ctx.fillRect(0,0,w,h);
   let visibleLoaded=0,visiblePending=0,visibleFailed=0,offlineLoaded=0;
   ctx.strokeStyle='#99ada7';ctx.lineWidth=1;ctx.beginPath();
@@ -71,67 +114,125 @@ window.createRidMap=function(canvas,onSelect,options={}){
   for(const city of RidOfflineCities.concat(RidChinaCities)){if(z<5&&(city[3]||0)>2)continue;if(z<7&&(city[3]||0)>5)continue;const p=point(city[0],city[1],w,h);if(p[0]<-60||p[0]>w+60||p[1]<0||p[1]>h)continue;const width=ctx.measureText(city[2]).width+10,box=[p[0]-3,p[1]-17,p[0]+width,p[1]+4];if(labels.some(b=>box[0]<b[2]&&box[2]>b[0]&&box[1]<b[3]&&box[3]>b[1]))continue;labels.push(box);ctx.beginPath();ctx.arc(p[0],p[1],2,0,2*Math.PI);ctx.fill();ctx.fillText(city[2],p[0]+4,p[1]-4);}
   if(z>=8){ctx.fillStyle='#80634f';ctx.font='10px -apple-system,sans-serif';for(const place of RidHistoricalCountySeats){const p=point(place[0],place[1],w,h);if(p[0]<-60||p[0]>w+60||p[1]<0||p[1]>h)continue;const width=ctx.measureText(place[2]).width+9,box=[p[0]-3,p[1]-15,p[0]+width,p[1]+4];if(labels.some(b=>box[0]<b[2]&&box[2]>b[0]&&box[1]<b[3]&&box[3]>b[1]))continue;labels.push(box);ctx.beginPath();ctx.arc(p[0],p[1],1.8,0,2*Math.PI);ctx.fill();ctx.fillText(place[2],p[0]+4,p[1]-3);}}
 
-  const center=M.project(viewLat,viewLon,z),left=center[0]-w/2,top=center[1]-h/2,tileZoom=Math.floor(z),tileSize=256*2**(z-tileZoom),n=2**tileZoom;
+  const vc=disp(viewLat,viewLon),center=M.project(vc[0],vc[1],z),left=center[0]-w/2,top=center[1]-h/2,tileZoom=Math.floor(z),tileSize=256*2**(z-tileZoom),n=2**tileZoom;
   for(let x=Math.floor(left/tileSize);x<=Math.floor((left+w)/tileSize);x++)for(let y=Math.floor(top/tileSize);y<=Math.floor((top+h)/tileSize);y++){
    const px=x*tileSize-left,py=y*tileSize-top;ctx.strokeStyle='#d8e3e4';ctx.strokeRect(px,py,tileSize,tileSize);
    if(y>=0&&y<n){const tx=((x%n)+n)%n,key=tileZoom+'/'+tx+'/'+y;let local=offlineCache.get(key);if(local===undefined){offlineCache.set(key,null);RidOfflineTiles.get(key).then(blob=>{if(!blob)return;const image=new Image();const url=URL.createObjectURL(blob);image.onload=()=>{URL.revokeObjectURL(url);queue();};image.onerror=()=>URL.revokeObjectURL(url);image.src=url;offlineCache.set(key,image);if(offlineCache.size>256)offlineCache.delete(offlineCache.keys().next().value);queue();}).catch(()=>{});}else if(local&&local.complete&&local.naturalWidth){ctx.drawImage(local,px,py,tileSize,tileSize);offlineLoaded++;continue;}}
-   if(online&&y>=0&&y<n){const tx=((x%n)+n)%n,key=provider+'/'+tileZoom+'/'+tx+'/'+y;let im=cache.get(key);
-    if(!im){
-      im=new Image();cache.set(key,im);const ownProvider=provider,ownAttempt=attempt;
-      const timeout=setTimeout(()=>{if(!im.naturalWidth){im.failed=true;fallback(ownProvider,ownAttempt);queue();}},6000);
-      im.onload=()=>{clearTimeout(timeout);im.failed=false;if(ownProvider===provider&&ownAttempt===attempt){loadedTiles++;tileError=false;}queue();};
-      im.onerror=()=>{clearTimeout(timeout);im.failed=true;fallback(ownProvider,ownAttempt);queue();};
-      im.src=provider===0?'https://tile.openstreetmap.org/'+tileZoom+'/'+tx+'/'+y+'.png':'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/'+tileZoom+'/'+y+'/'+tx;
-      if(cache.size>96)cache.delete(cache.keys().next().value);
+   if(online&&y>=0&&y<n){const tx=((x%n)+n)%n,urls=tileUrls(layer,tileZoom,tx,y);
+    for(let li=0;li<urls.length;li++){
+     const key=layer+':'+li+'/'+tileZoom+'/'+tx+'/'+y;let im=cache.get(key);
+     if(!im){
+      im=new Image();cache.set(key,im);const ownLayer=layer,ownAttempt=attempt,isBase=li===0;
+      const timeout=setTimeout(()=>{if(!im.naturalWidth){im.failed=true;if(isBase)fallback(ownLayer,ownAttempt);queue();}},6000);
+      im.onload=()=>{clearTimeout(timeout);im.failed=false;if(ownLayer===layer&&ownAttempt===attempt&&isBase){loadedTiles++;tileError=false;}queue();};
+      im.onerror=()=>{clearTimeout(timeout);im.failed=true;if(isBase)fallback(ownLayer,ownAttempt);queue();};
+      im.src=urls[li];
+      if(cache.size>128)cache.delete(cache.keys().next().value);
+     }
+     if(im.complete&&im.naturalWidth){ctx.drawImage(im,px,py,tileSize,tileSize);if(li===0)visibleLoaded++;}
+     else if(li===0){if(im.failed)visibleFailed++;else visiblePending++;}
     }
-    if(im.complete&&im.naturalWidth){ctx.drawImage(im,px,py,tileSize,tileSize);visibleLoaded++;}
-    else if(im.failed)visibleFailed++;else visiblePending++;
    }
   }
+  const hitOffline=offlineLoaded>0&&visibleLoaded===0;if(hitOffline!==lastOfflineHit){lastOfflineHit=hitOffline;queue();return;}
   if(radius){ctx.beginPath();for(let i=0;i<=96;i++){const p=M.destination(lat,lon,radius,i/96*2*Math.PI),v=point(p[0],p[1],w,h);i?ctx.lineTo(...v):ctx.moveTo(...v);}ctx.closePath();ctx.fillStyle='#087e7912';ctx.fill();ctx.strokeStyle='#087e79';ctx.lineWidth=2;ctx.setLineDash([6,5]);ctx.stroke();ctx.setLineDash([]);}
-  for(const item of items){if(Array.isArray(item.trail)&&item.trail.length>1){ctx.beginPath();for(let i=0;i<item.trail.length;i++){const tp=point(item.trail[i][0],item.trail[i][1],w,h);i?ctx.lineTo(...tp):ctx.moveTo(...tp);}ctx.strokeStyle=item.phase==='off'?'#95a5a655':item.phase==='return'?'#d16b3588':'#087e7970';ctx.lineWidth=1.6;ctx.stroke();}if(typeof item.takeoffLat==='number'&&typeof item.takeoffLon==='number'){const tp=point(item.takeoffLat,item.takeoffLon,w,h);if(typeof item.opLat==='number'&&typeof item.opLon==='number'&&z>=13){const op=point(item.opLat,item.opLon,w,h);ctx.beginPath();ctx.moveTo(...op);ctx.lineTo(...tp);ctx.strokeStyle='#6751a488';ctx.lineWidth=1;ctx.setLineDash([2,2]);ctx.stroke();ctx.setLineDash([]);ctx.beginPath();ctx.arc(...op,2.6,0,2*Math.PI);ctx.fillStyle='#d16b35';ctx.fill();}ctx.beginPath();ctx.arc(...tp,2,0,2*Math.PI);ctx.fillStyle='#6751a477';ctx.fill();}const p=point(item.lat,item.lon,w,h),a=(item.heading||0)*Math.PI/180,off=item.phase==='off',g=item.ground||off||item.phase==='ground'||item.phase==='landed',col=off?'#95a5a6':g?'#6751a4':item.phase==='takeoff'||item.phase==='landing'?'#d16b35':item.phase==='hover'?'#2476db':'#087e79';ctx.save();ctx.translate(...p);ctx.rotate(a);ctx.beginPath();if(g){ctx.arc(0,0,off?3.2:4,0,2*Math.PI);}else{ctx.moveTo(0,-6);ctx.lineTo(4,5);ctx.lineTo(0,3);ctx.lineTo(-4,5);ctx.closePath();}ctx.fillStyle=col;ctx.fill();if(item.phase==='hover'){ctx.beginPath();ctx.arc(0,0,6.5,0,2*Math.PI);ctx.strokeStyle='#2476db88';ctx.lineWidth=1.2;ctx.stroke();}ctx.restore();if(item.label){ctx.fillStyle='#203f4e';ctx.font='11px -apple-system,sans-serif';ctx.fillText(item.label,p[0]+8,p[1]-7);}}
+  let selectedItem=null;
+  for(const item of items){
+   if(typeof item.lat!=='number'||typeof item.lon!=='number')continue;
+   const isSel=radar&&selectedId!==null&&item.id===selectedId;if(isSel)selectedItem=item;
+   if(Array.isArray(item.trail)&&item.trail.length>1){ctx.beginPath();for(let i=0;i<item.trail.length;i++){const tp=point(item.trail[i][0],item.trail[i][1],w,h);i?ctx.lineTo(...tp):ctx.moveTo(...tp);}ctx.strokeStyle=isSel?'#d16b35cc':item.phase==='off'?'#95a5a655':item.phase==='return'?'#d16b3588':'#087e7980';ctx.lineWidth=isSel?2.4:1.6;ctx.stroke();}
+   if(!radar&&typeof item.takeoffLat==='number'&&typeof item.takeoffLon==='number'){const tp=point(item.takeoffLat,item.takeoffLon,w,h);if(typeof item.opLat==='number'&&typeof item.opLon==='number'&&z>=13){const op=point(item.opLat,item.opLon,w,h);ctx.beginPath();ctx.moveTo(...op);ctx.lineTo(...tp);ctx.strokeStyle='#6751a488';ctx.lineWidth=1;ctx.setLineDash([2,2]);ctx.stroke();ctx.setLineDash([]);ctx.beginPath();ctx.arc(...op,2.6,0,2*Math.PI);ctx.fillStyle='#d16b35';ctx.fill();}ctx.beginPath();ctx.arc(...tp,2,0,2*Math.PI);ctx.fillStyle='#6751a477';ctx.fill();}
+   const p=point(item.lat,item.lon,w,h),a=(item.heading||0)*Math.PI/180,off=item.phase==='off',g=item.ground||off||item.phase==='ground'||item.phase==='landed',col=item.emergency?'#bf4146':off?'#95a5a6':g?'#6751a4':item.phase==='takeoff'||item.phase==='landing'?'#d16b35':item.phase==='hover'?'#2476db':'#087e79';
+   if(isSel){ctx.beginPath();ctx.arc(p[0],p[1],15,0,2*Math.PI);ctx.fillStyle='#d16b3528';ctx.fill();ctx.strokeStyle='#d16b35';ctx.lineWidth=2;ctx.stroke();}
+   ctx.save();ctx.translate(...p);ctx.rotate(a);ctx.beginPath();
+   if(g){ctx.arc(0,0,radar?6:(off?3.2:4),0,2*Math.PI);}
+   else{const s=radar?1.35:1;ctx.moveTo(0,-6*s);ctx.lineTo(4.4*s,5.2*s);ctx.lineTo(0,3*s);ctx.lineTo(-4.4*s,5.2*s);ctx.closePath();}
+   ctx.fillStyle=col;ctx.fill();if(radar){ctx.strokeStyle='#ffffff';ctx.lineWidth=1.6;ctx.stroke();}
+   if(item.phase==='hover'){ctx.beginPath();ctx.arc(0,0,6.5,0,2*Math.PI);ctx.strokeStyle='#2476db88';ctx.lineWidth=1.2;ctx.stroke();}
+   ctx.restore();
+   if(item.label){
+    ctx.font=(isSel?'bold ':'')+'11px -apple-system,sans-serif';
+    if(radar){
+     const tw=ctx.measureText(item.label).width+10,bx=p[0]+10,by=p[1]-17;
+     ctx.fillStyle=isSel?'#182b3aeb':'#ffffffeb';ctx.strokeStyle=isSel?'#d16b35':'#cbd6dc';ctx.lineWidth=1.1;
+     ctx.beginPath();ctx.rect(bx,by,tw,19);ctx.fill();ctx.stroke();
+     ctx.fillStyle=isSel?'#ffffff':'#182b3a';ctx.fillText(item.label,bx+5,by+13);
+    }else{ctx.fillStyle='#203f4e';ctx.fillText(item.label,p[0]+8,p[1]-7);}
+   }
+  }
+  if(selectedItem){
+   const ap=point(selectedItem.lat,selectedItem.lon,w,h);
+   const drawLink=(la,lo,col,label,shape)=>{
+    if(typeof la!=='number'||typeof lo!=='number')return;
+    const gp=point(la,lo,w,h);
+    ctx.save();ctx.beginPath();ctx.moveTo(...ap);ctx.lineTo(...gp);ctx.strokeStyle=col+'bb';ctx.lineWidth=1.8;ctx.setLineDash([5,4]);ctx.stroke();ctx.setLineDash([]);ctx.restore();
+    drawPin(gp[0],gp[1],col,label,shape);
+   };
+   drawLink(selectedItem.takeoffLat,selectedItem.takeoffLon,'#6751a4','起飞点','diamond');
+   drawLink(selectedItem.opLat,selectedItem.opLon,'#d16b35','飞手位置','circle');
+   drawLink(selectedItem.homeLat,selectedItem.homeLon,'#bf4146','返航点','home');
+  }
   if(ipLocation){
    const p=point(ipLocation.lat,ipLocation.lon,w,h);
    ctx.beginPath();ctx.arc(...p,13,0,2*Math.PI);ctx.fillStyle='#2476db24';ctx.fill();
    ctx.beginPath();ctx.arc(...p,6,0,2*Math.PI);ctx.fillStyle='#2476db';ctx.fill();ctx.strokeStyle='white';ctx.lineWidth=2;ctx.stroke();
-   ctx.font='bold 12px -apple-system,sans-serif';ctx.fillStyle='#1556a6';ctx.fillText('IP 估算位置',p[0]+17,p[1]+4);
+   ctx.font='bold 12px -apple-system,sans-serif';ctx.fillStyle='#1556a6';ctx.fillText(ipLocation.city?'IP · '+ipLocation.city:'IP 估算位置',p[0]+17,p[1]+4);
   }
   if(selected){const p=point(lat,lon,w,h);ctx.beginPath();ctx.arc(...p,5,0,2*Math.PI);ctx.fillStyle='#d16b35';ctx.fill();ctx.strokeStyle='white';ctx.lineWidth=2;ctx.stroke();}
-  ctx.fillStyle='#203f4e';ctx.font='11px -apple-system,sans-serif';ctx.fillText(radius?(radius>=1000?'半径 '+(radius/1000)+' km · WGS-84':'半径 '+radius+' m · WGS-84'):'固定参数选点 · WGS-84',12,h-15);
-  status.textContent=!online?(offlineLoaded?'离线瓦片地图 · ':'离线概览：市界和县城为历史近似，可能有遗漏 · ')+'拖动浏览 · 双指或滚轮缩放 · 点击选点':visibleLoaded?(provider===0?'街道地图 · ':'卫星地图 · ')+(visiblePending?'加载中 · ':'')+'拖动浏览 · 双指或滚轮缩放 · 点击选点':visiblePending?'地图正在加载…':visibleFailed?'地图联网失败，显示离线概览或已导入瓦片':'地图准备中';
+  const layerLabel=layer==='gaode-street'?'高德街道（已纠偏）':layer==='gaode-sat'?'高德卫星（已纠偏）':layer==='esri'?'Esri 卫星图':'OpenStreetMap';
+  ctx.fillStyle='#203f4e';ctx.font='11px -apple-system,sans-serif';
+  ctx.fillText(radar?('实时侦测地图 · '+(online&&visibleLoaded?layerLabel:'离线概览')+' · WGS-84'):(radius?(radius>=1000?'半径 '+(radius/1000)+' km · WGS-84':'半径 '+radius+' m · WGS-84'):'固定参数选点 · WGS-84'),12,h-15);
+  const actionHint=radar?'拖动浏览 · 双指或滚轮缩放 · 点击飞机查看起飞点/飞手/返航点':'拖动浏览 · 双指或滚轮缩放 · 点击选点';
+  status.textContent=!online?(offlineLoaded?'离线瓦片地图 · ':'离线概览：市界和县城为历史近似 · ')+actionHint:visibleLoaded?layerLabel+' · '+(visiblePending?'加载中 · ':'')+actionHint:visiblePending?'在线地图加载中…（无外网时自动显示离线底图）':visibleFailed?'在线地图加载失败，已回退离线概览':'地图准备中';
  }
- function fallback(ownProvider,ownAttempt){
-  if(ownProvider!==provider||ownAttempt!==attempt)return;
+ function fallback(ownLayer,ownAttempt){
+  if(ownLayer!==layer||ownAttempt!==attempt)return;
   tileError=true;
-  // Try the public imagery service if the street-map service is unreachable.
-  if(provider===0&&loadedTiles===0){provider=1;loadedTiles=0;queue();}
+  if(loadedTiles===0){
+   if(layer==='gaode-street'||layer==='gaode-sat'){layer='esri';loadedTiles=0;queue();}
+   else if(layer==='osm'){layer='esri';loadedTiles=0;queue();}
+  }
  }
  const credit=document.createElement('div');credit.className='map-attribution';
- credit.style.cssText='font:11px -apple-system,sans-serif;color:#456;padding:6px 0';
- credit.innerHTML='离线概览：Natural Earth、历史 1:400 万中国区划与 2023 年地名（仅供概览，非现行权威边界或精确定位） · 在线地图 © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a> · 卫星：Esri, Maxar, Earthstar Geographics';
+ credit.style.cssText='font:11px -apple-system,sans-serif;color:#456;padding:6px 10px';
+ credit.innerHTML='底图：高德在线（自动 WGS-84→GCJ-02 纠偏）· Esri 卫星 · <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OSM</a> · 内置离线概览';
  canvas.after(credit);
- const offlineControls=document.createElement('div');offlineControls.style.cssText='font:12px -apple-system,sans-serif;line-height:1.7;padding:5px 0';
- const importButton=document.createElement('button');importButton.type='button';importButton.className='btn secondary';importButton.textContent='导入离线瓦片文件夹';
- const fileButton=document.createElement('button');fileButton.type='button';fileButton.className='btn secondary';fileButton.textContent='导入瓦片文件';
- const folder=document.createElement('input');folder.type='file';folder.multiple=true;folder.setAttribute('webkitdirectory','');folder.hidden=true;
- const files=document.createElement('input');files.type='file';files.multiple=true;files.accept='image/png,image/jpeg,image/webp';files.hidden=true;
- const note=document.createElement('span');note.textContent=' 支持 XYZ 标准 z/x/y.png 文件夹或 z_x_y.png 文件；详细地图保存在本机浏览器。';
- const result=document.createElement('div');result.setAttribute('role','status');
- offlineControls.append(importButton,fileButton,folder,files,note,result);credit.after(offlineControls);
- importButton.onclick=()=>folder.click();fileButton.onclick=()=>files.click();
- async function importTiles(input){if(!input.files.length)return;importButton.disabled=fileButton.disabled=true;try{const n=await RidOfflineTiles.import(input.files,(a,b)=>{result.textContent='正在导入 '+a+' / '+b+' 张…';});result.textContent='已导入 '+n+' 张瓦片，断网时可在本浏览器使用。';}catch(e){result.textContent='导入未完成：'+(e.message||'浏览器存储不可用')+'；已写入的瓦片会保留。';RidOfflineTiles.listeners.forEach(f=>f());}finally{input.value='';importButton.disabled=fileButton.disabled=false;}}
- folder.onchange=()=>importTiles(folder);files.onchange=()=>importTiles(files);
+ if(!compact){
+  const offlineControls=document.createElement('div');offlineControls.style.cssText='font:12px -apple-system,sans-serif;line-height:1.7;padding:5px 10px';
+  const importButton=document.createElement('button');importButton.type='button';importButton.className='btn secondary';importButton.textContent='导入离线瓦片文件夹';
+  const fileButton=document.createElement('button');fileButton.type='button';fileButton.className='btn secondary';fileButton.textContent='导入瓦片文件';
+  const folder=document.createElement('input');folder.type='file';folder.multiple=true;folder.setAttribute('webkitdirectory','');folder.hidden=true;
+  const files=document.createElement('input');files.type='file';files.multiple=true;files.accept='image/png,image/jpeg,image/webp';files.hidden=true;
+  const note=document.createElement('span');note.textContent=' 支持 XYZ 标准 z/x/y.png 文件夹或 z_x_y.png 文件；详细地图保存在本机浏览器。';
+  const result=document.createElement('div');result.setAttribute('role','status');
+  offlineControls.append(importButton,fileButton,folder,files,note,result);credit.after(offlineControls);
+  importButton.onclick=()=>folder.click();fileButton.onclick=()=>files.click();
+  async function importTiles(input){if(!input.files.length)return;importButton.disabled=fileButton.disabled=true;try{const n=await RidOfflineTiles.import(input.files,(a,b)=>{result.textContent='正在导入 '+a+' / '+b+' 张…';});result.textContent='已导入 '+n+' 张瓦片，断网时可在本浏览器使用。';}catch(e){result.textContent='导入未完成：'+(e.message||'浏览器存储不可用')+'；已写入的瓦片会保留。';RidOfflineTiles.listeners.forEach(f=>f());}finally{input.value='';importButton.disabled=fileButton.disabled=false;}}
+  folder.onchange=()=>importTiles(folder);files.onchange=()=>importTiles(files);
+ }
  RidOfflineTiles.listeners.push(()=>{offlineCache.clear();queue();});
 
  const external=document.createElement('a');external.textContent='在高德查看当前地图中心';external.target='_blank';external.rel='noopener';external.className='coordinate-link';
  external.onclick=()=>{external.href='https://uri.amap.com/marker?position='+encodeURIComponent(viewLon+','+viewLat)+'&coordinate=wgs84&name='+encodeURIComponent('RID 地图中心')+'&callnative=0';};
  credit.append(document.createTextNode(' · '),external);external.href='https://uri.amap.com/marker?position=121.47,31.23&coordinate=wgs84&callnative=0';
  function select(a,b){if(disabled||!Number.isFinite(a)||!Number.isFinite(b)||Math.abs(a)>85||Math.abs(b)>180)return false;viewClaimed=true;lat=a;lon=b;selected=true;items=[];onSelect(lat,lon);queue();return true;}
+ function pickRadarItem(clientX,clientY){
+  const r=canvas.getBoundingClientRect(),x=clientX-r.left,y=clientY-r.top;
+  let best=null,bestDist=26;
+  for(const item of items){
+   if(typeof item.lat!=='number'||typeof item.lon!=='number')continue;
+   const p=point(item.lat,item.lon,r.width,r.height),dist=Math.hypot(p[0]-x,p[1]-y);
+   if(dist<=bestDist){bestDist=dist;best=item;}
+  }
+  selectedId=best?best.id:null;
+  if(typeof options.onSelectItem==='function')options.onSelectItem(best);
+  queue();
+ }
  function localPoint(p){const r=canvas.getBoundingClientRect();return [p.x-r.left-r.width/2,p.y-r.top-r.height/2];}
- function coordinateAt(p){const c=M.project(viewLat,viewLon,z),offset=localPoint(p);return M.unproject(c[0]+offset[0],c[1]+offset[1],z);}
+ function coordinateAt(p){const vc=disp(viewLat,viewLon),c=M.project(vc[0],vc[1],z),offset=localPoint(p),u=M.unproject(c[0]+offset[0],c[1]+offset[1],z);return useGcj()?M.gcjToWgs(u[0],u[1]):u;}
  function zoomAt(level,p,anchor=coordinateAt(p)){
-  z=Math.max(3,Math.min(17,level));const offset=localPoint(p),c=M.project(anchor[0],anchor[1],z),v=M.unproject(c[0]-offset[0],c[1]-offset[1],z);
-  viewClaimed=true;viewLat=Math.max(-85,Math.min(85,v[0]));viewLon=v[1];queue();
+  z=Math.max(3,Math.min(maxZ,level));const offset=localPoint(p),ad=disp(anchor[0],anchor[1]),c=M.project(ad[0],ad[1],z),v=M.unproject(c[0]-offset[0],c[1]-offset[1],z),wgs=useGcj()?M.gcjToWgs(v[0],v[1]):v;
+  viewClaimed=true;viewLat=Math.max(-85,Math.min(85,wgs[0]));viewLon=wgs[1];queue();
  }
  function beginGesture(moved=true){
   drag=null;pinch=null;const points=[...pointers.values()];
@@ -144,14 +245,14 @@ window.createRidMap=function(canvas,onSelect,options={}){
  });
  function moveGesture(){
   if(pinch){const [a,b]=pointers.values(),mid={x:(a.x+b.x)/2,y:(a.y+b.y)/2},distance=Math.max(1,Math.hypot(b.x-a.x,b.y-a.y));zoomAt(pinch.zoom+Math.log2(distance/pinch.distance),mid,pinch.anchor);}
-  else if(drag){const [p]=pointers.values(),dx=p.x-drag.x,dy=p.y-drag.y;if(Math.hypot(dx,dy)>5)drag.moved=true;if(drag.moved){const c=M.project(drag.lat,drag.lon,z),v=M.unproject(c[0]-dx,c[1]-dy,z);viewLat=Math.max(-85,Math.min(85,v[0]));viewLon=v[1];queue();}}
+  else if(drag){const [p]=pointers.values(),dx=p.x-drag.x,dy=p.y-drag.y;if(Math.hypot(dx,dy)>5)drag.moved=true;if(drag.moved){const dc=disp(drag.lat,drag.lon),c=M.project(dc[0],dc[1],z),v=M.unproject(c[0]-dx,c[1]-dy,z),wgs=useGcj()?M.gcjToWgs(v[0],v[1]):v;viewLat=Math.max(-85,Math.min(85,wgs[0]));viewLon=wgs[1];queue();}}
  }
  canvas.addEventListener('pointermove',e=>{
   if(disabled||(nativeTouch&&e.pointerType==='touch')||!pointers.has(e.pointerId))return;pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});moveGesture();
  });
  function endPointer(e,cancelled=false){
   if(!pointers.has(e.pointerId))return;const clicked=!cancelled&&pointers.size===1&&drag&&!drag.moved;pointers.delete(e.pointerId);beginGesture();
-  if(clicked){const p=coordinateAt({x:e.clientX,y:e.clientY});select(p[0],p[1]);}
+  if(clicked){if(radar)pickRadarItem(e.clientX,e.clientY);else{const p=coordinateAt({x:e.clientX,y:e.clientY});select(p[0],p[1]);}}
  }
  canvas.addEventListener('pointerup',e=>{if(!(nativeTouch&&e.pointerType==='touch'))endPointer(e);});
  canvas.addEventListener('pointercancel',e=>{if(!(nativeTouch&&e.pointerType==='touch'))endPointer(e,true);});
@@ -174,32 +275,45 @@ window.createRidMap=function(canvas,onSelect,options={}){
   zoomAt(z-Math.max(-120,Math.min(120,delta))*0.003,{x:e.clientX,y:e.clientY});
  },{passive:false});
  new ResizeObserver(queue).observe(canvas);
- const ipInfo=document.createElement('p');ipInfo.className='help ip-location-status';ipInfo.setAttribute('role','status');
- ipInfo.style.cssText='margin:10px 0;color:#1556a6;line-height:1.7';canvas.parentElement.after(ipInfo);
- const ipButton=document.createElement('button');ipButton.type='button';ipButton.className='btn secondary';ipButton.textContent='回到 IP 大概位置';
- ipButton.style.cssText='margin:0 0 10px';ipInfo.after(ipButton);
+ const ipInfo=options.ipStatus||document.createElement('p');
+ if(!options.ipStatus){ipInfo.className='help ip-location-status';ipInfo.setAttribute('role','status');ipInfo.style.cssText='margin:10px 0;color:#1556a6;line-height:1.7';canvas.parentElement.after(ipInfo);}
+ const ipButton=options.ipButton||document.createElement('button');
+ if(!options.ipButton){ipButton.type='button';ipButton.className='btn secondary';ipButton.textContent='回到 IP 大概位置';ipButton.style.cssText='margin:0 0 10px';ipInfo.after(ipButton);}
  function updateIp(location,manual=false){
-  if(!location){ipInfo.textContent='IP 大概位置暂不可用，可继续在地图上点选。需要手机能够访问互联网。';queue();return;}
+  if(!location){ipInfo.textContent=radar?'IP 定位暂不可用（需终端具备外网连接）；收到带 GPS 的飞机后可一键居中。':'IP 大概位置暂不可用，可继续在地图上点选。需要手机能够访问互联网。';queue();return;}
   ipLocation=location;
-  ipInfo.textContent='IP 估算位置'+(location.label?'：'+location.label:'')+' · '+location.lat.toFixed(2)+', '+location.lon.toFixed(2)+'。可能与实际位置相差较远；点击地图选择所需位置。';
-  if(manual||!viewClaimed){viewLat=location.lat;viewLon=location.lon;z=10;}
+  ipInfo.textContent='IP 所在区域'+(location.label?'：'+location.label:'')+' · '+location.lat.toFixed(3)+', '+location.lon.toFixed(3)+(radar?'（地级市近似位置）':'。可能与实际位置相差较远；点击地图选择所需位置。');
+  if(manual||!viewClaimed){viewLat=location.lat;viewLon=location.lon;z=radar?11:10;}
   queue();
  }
- ipInfo.textContent='正在根据访问公网 IP 估算位置…';
+ ipInfo.textContent='正在根据访问公网 IP 定位所在城市…';
  window.RidIpLocation.lookup().then(location=>updateIp(location));
  ipButton.onclick=async()=>{
   viewClaimed=true;
-  if(ipLocation){viewLat=ipLocation.lat;viewLon=ipLocation.lon;z=10;queue();return;}
-  ipButton.disabled=true;ipInfo.textContent='正在重新估算 IP 大概位置…';
+  if(ipLocation){viewLat=ipLocation.lat;viewLon=ipLocation.lon;z=radar?11:10;queue();return;}
+  ipButton.disabled=true;ipInfo.textContent='正在重新获取 IP 所在城市…';
   try{updateIp(await window.RidIpLocation.lookup(true),true);}finally{ipButton.disabled=false;}
  };
  function setAnchor(a,b,recenter=true,claim=true){
-  lat=a;lon=b;selected=true;
+  lat=a;lon=b;selected=!radar;
   if(recenter&&(claim||(!viewClaimed&&!ipLocation))){viewLat=a;viewLon=b;z=Math.max(5,Math.min(16,Math.floor(Math.log2(156543.03392*Math.cos(a*Math.PI/180)*Math.max(240,Math.min(canvas.clientWidth,canvas.clientHeight))/(radius?radius*2.2:5000)))));}
   if(claim)viewClaimed=true;
   queue();
  }
- return {draw:queue,select,setSelected(v){selected=v;queue();},setRadius(r,recenter=false){if(Number.isFinite(r)&&r>=0){radius=r;if(recenter)setAnchor(lat,lon,true,true);else queue();}},setCenter(a,b,recenter=true){setAnchor(a,b,recenter,true);},focusCity(a,b){setAnchor(a,b,true,true);z=8;queue();},setInitialCenter(a,b){setAnchor(a,b,true,false);},claimView(){viewClaimed=true;},setItems(v){items=v;queue();},setDisabled(v){disabled=v;if(v)clearGesture();canvas.setAttribute('aria-disabled',String(v));},zoom(d){if(disabled||!Number.isFinite(d))return;clearGesture();const r=canvas.getBoundingClientRect();zoomAt(z+d,{x:r.left+r.width/2,y:r.top+r.height/2});},online(v){online=v;tileError=false;provider=0;attempt++;loadedTiles=0;cache.clear();for(const [key,im] of cache)if(im.complete&&!im.naturalWidth)cache.delete(key);queue();},recenter(){viewClaimed=true;viewLat=lat;viewLon=lon;queue();}};
+ function fitPoints(pts,claim=true){
+  const valid=pts.filter(p=>Array.isArray(p)&&Number.isFinite(p[0])&&Number.isFinite(p[1])&&Math.abs(p[0])<=85&&Math.abs(p[1])<=180);
+  if(!valid.length)return false;
+  if(claim)viewClaimed=true;
+  if(valid.length===1){viewLat=valid[0][0];viewLon=valid[0][1];z=Math.max(z,14);queue();return true;}
+  let minLa=90,maxLa=-90,minLo=180,maxLo=-180;
+  for(const [la,lo] of valid){if(la<minLa)minLa=la;if(la>maxLa)maxLa=la;if(lo<minLo)minLo=lo;if(lo>maxLo)maxLo=lo;}
+  viewLat=(minLa+maxLa)/2;viewLon=(minLo+maxLo)/2;
+  const span=Math.max(200,M.distanceM(minLa,minLo,maxLa,maxLo)*1.45);
+  const side=Math.max(240,Math.min(canvas.clientWidth||360,canvas.clientHeight||320));
+  z=Math.max(5,Math.min(16,Math.floor(Math.log2(156543.03392*Math.cos(viewLat*Math.PI/180)*side/span))));
+  queue();return true;
+ }
+ return {draw:queue,select,setSelected(v){selected=v;queue();},setSelectedId(id){selectedId=id??null;queue();},setRadius(r,recenter=false){if(Number.isFinite(r)&&r>=0){radius=r;if(recenter)setAnchor(lat,lon,true,true);else queue();}},setCenter(a,b,recenter=true){setAnchor(a,b,recenter,true);},focusPoint(a,b,zoom){if(!Number.isFinite(a)||!Number.isFinite(b))return;viewClaimed=true;viewLat=a;viewLon=b;if(Number.isFinite(zoom))z=Math.max(3,Math.min(maxZ,zoom));queue();},fitPoints,focusCity(a,b){setAnchor(a,b,true,true);z=8;queue();},setInitialCenter(a,b){setAnchor(a,b,true,false);},claimView(){viewClaimed=true;},hasClaimedView(){return viewClaimed;},setItems(v){items=v;queue();},setDisabled(v){disabled=v;if(v)clearGesture();canvas.setAttribute('aria-disabled',String(v));},zoom(d){if(disabled||!Number.isFinite(d))return;clearGesture();const r=canvas.getBoundingClientRect();zoomAt(z+d,{x:r.left+r.width/2,y:r.top+r.height/2});},setLayer(name){layer=name||defaultLayer;online=true;tileError=false;attempt++;loadedTiles=0;cache.clear();queue();},getLayer(){return layer;},getIpLocation(){return ipLocation;},online(v){online=v;tileError=false;layer=defaultLayer;attempt++;loadedTiles=0;cache.clear();queue();},recenter(){viewClaimed=true;viewLat=lat;viewLon=lon;queue();}};
 };
 // Photon uses GeoJSON [longitude,latitude]; all displayed/selected coordinates
 // remain WGS-84. No location bias or form coordinates are sent to the service.

@@ -50,6 +50,7 @@ template<class Emit> void wifiFrame(const uint8_t *p,size_t n,Emit emit) {
       size_t len=p[pos+1];if(len>n-pos-2)return;const uint8_t *ie=p+pos+2;
       if(p[pos]==221 && len>=4) {
         if(len>=6 && ie[0]==0xFA && ie[1]==0x0B && ie[2]==0xBC && ie[3]==0x0D && validPayload(ie+5,len-5))emit(ie+5,len-5,uint8_t(0),uint8_t(2));
+        if(len>=60 && ie[0]==0x26 && ie[1]==0x37 && ie[2]==0x12 && ie[3]==0x58 && ie[6]==0x10 && validDjiDroneId(ie+7,len-7))emit(ie+7,len-7,uint8_t(2),uint8_t(4));
         cnCandidates(ie,len,[&](const uint8_t *d,size_t z,uint8_t proto){emit(d,z,proto,uint8_t(2));});
       }
       // A GB type byte can be carried as an extension element's ID. Only

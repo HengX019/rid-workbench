@@ -188,3 +188,64 @@ test('mobile tap still selects once and touch cancellation or disable never sele
   h.map.setDisabled(false);
   assert.equal(h.selections.length, 1);
 });
+
+test('WGS-84 to GCJ-02 transform, Gaode online tiles, and radar aircraft click selection', () => {
+  const nodes = [], frames = [], imageUrls = [], picked = [];
+  const element = () => {
+    const node = {style: {}, setAttribute() {}, append() {}, after() {}, addEventListener() {}};
+    nodes.push(node); return node;
+  };
+  const listeners = new Map();
+  const context = new Proxy({}, {get(target, key) {
+    if (key === 'measureText') return text => ({width: String(text).length * 6});
+    return target[key] || (() => {});
+  }});
+  const rect = {left: 0, top: 0, width: 400, height: 300};
+  const canvas = {
+    ...element(), parentElement: element(), clientWidth: 400, clientHeight: 300,
+    getBoundingClientRect: () => rect, getContext: () => context,
+    addEventListener: (name, handler, options) => listeners.set(name, {handler, options}),
+    setPointerCapture() {}, hasPointerCapture: () => false, releasePointerCapture() {}
+  };
+  const sandbox = {
+    document: {createElement: element, createTextNode: text => ({textContent: text})}, devicePixelRatio: 1, URL,
+    requestAnimationFrame: cb => frames.push(cb), ResizeObserver: class {observe() {}},
+    Image: class {set src(url) {imageUrls.push(url);}}, setTimeout() {return 0;}, clearTimeout() {},
+  };
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(source, sandbox);
+  sandbox.RidIpLocation.lookup = () => Promise.resolve({lat: 31.23, lon: 121.47, city: 'Shanghai', label: 'Shanghai'});
+  sandbox.RidOfflineTiles.get = () => Promise.resolve(null);
+
+  const gcj = sandbox.RidMapMath.wgsToGcj(31.2304, 121.4737);
+  assert.ok(Math.abs(gcj[0] - 31.2304) > 0.0005 && Math.abs(gcj[1] - 121.4737) > 0.002);
+  const back = sandbox.RidMapMath.gcjToWgs(gcj[0], gcj[1]);
+  assert.ok(Math.abs(back[0] - 31.2304) < 1e-4 && Math.abs(back[1] - 121.4737) < 1e-4);
+  assert.deepEqual([...sandbox.RidMapMath.wgsToGcj(37.7749, -122.4194)], [37.7749, -122.4194]);
+
+  const map = sandbox.createRidMap(canvas, () => {}, {
+    mode: 'radar', layer: 'gaode-street', online: true, compact: true, status: element(),
+    ipStatus: element(), ipButton: element(), onSelectItem: item => picked.push(item)
+  });
+  map.focusPoint(31.23, 121.47, 13);
+  map.setItems([{id: 'DRONE-1', lat: 31.23, lon: 121.47, takeoffLat: 31.229, takeoffLon: 121.469, opLat: 31.2291, opLon: 121.4692, homeLat: 31.2292, homeLon: 121.4693, label: 'mini5pro'}]);
+  while (frames.length) frames.shift()();
+  assert.ok(imageUrls.some(u => /^https:\/\/webrd0[1-4]\.is\.autonavi\.com\/appmaptile\?/.test(u)));
+
+  // Click exact center (200, 150) where DRONE-1 sits -> must select DRONE-1
+  const fire = (name, x, y) => listeners.get(name).handler({pointerId: 1, button: 0, clientX: x, clientY: y, preventDefault() {}});
+  fire('pointerdown', 200, 150); fire('pointerup', 200, 150);
+  assert.equal(picked.length, 1); assert.equal(picked[0].id, 'DRONE-1');
+
+  // Click far empty area -> deselects (null)
+  fire('pointerdown', 20, 20); fire('pointerup', 20, 20);
+  assert.equal(picked.length, 2); assert.equal(picked[1], null);
+
+  // Switch to Gaode satellite -> requests style=6 & style=8 overlay
+  imageUrls.length = 0;
+  map.setLayer('gaode-sat');
+  while (frames.length) frames.shift()();
+  assert.ok(imageUrls.some(u => u.includes('webst0') && u.includes('style=6')));
+  assert.ok(imageUrls.some(u => u.includes('webst0') && u.includes('style=8')));
+});

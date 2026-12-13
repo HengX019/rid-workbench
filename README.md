@@ -2,9 +2,9 @@
 
 基于 ESP32-S3 的无人机远程识别（RID）接收与实验工作台，面向中国大陆广播场景。手机或电脑连接设备热点后，可在浏览器查看收到的身份和位置，也可在发射界面使用模拟数据。
 
-> 当前版本：2.26。升级拟真航拍模拟与发射界面：无顺序随机 16 位飞手 ID 与 20 位 SN；选点中心支持 `500 m–20 km` 分布半径可选（单机航程严格控制在遥控器 `±10 km` 内）；每台飞手与起飞点相距 1.2–4.8 m 不重叠，上线即恒定加速度起桨、斜向爬升飞向目标建筑围绕运镜并间歇悬停，最后返航在起飞点 `±20 m` 内降落停桨并自动关机停发 RID；单槽高频轮播支持 `1/10/20/50/100` 台。广播编码、物理连续性与浏览器操作已完成自动化检查；第三方侦测器的实际接收显示仍需现场验证。
+> 当前版本：2.28。模拟发射升级至最高 **200 台**（`1/10/20/50/100/200` 台可选，BLE 提速至 25 ms/槽，清单流式输出），分布半径新增 **自定义（`100 m–50 km`，`m / km` 单位切换）**；模拟机型池移除不在大陆销售的道通消费级及未收录前缀，精选 20 款大陆主流大疆消费级／行业机 + 影翎 A1，确保「嗖嗖fly」等主流软件 100% 识别无“未知机型”（本机接收机库继续保留并扩展道通、极飞、飞米、博坦识别）；信号侦测页支持同机 `Wi-Fi + BLE` 自动合并、高德在线地图（WGS-84→GCJ-02 纠偏）、IP 城市定位及点击飞机精确查看起飞点／飞手／返航点。
 
-版本变化见 [更新日志](CHANGELOG.md)，最新同步与验证说明见 [2.26 发布说明](docs/releases/2.26.md) 与 [2.25 发布说明](docs/releases/2.25.md)，预编译固件见 [GitHub Releases (`v2.26`)](https://github.com/HengX019/rid-workbench/releases/tag/v2.26)。
+版本变化见 [更新日志](CHANGELOG.md)，最新同步与验证说明见 [2.28 发布说明](docs/releases/2.28.md) 与 [2.27 发布说明](docs/releases/2.27.md)，预编译固件见 [GitHub Releases](https://github.com/HengX019/rid-workbench/releases)。
 
 自 2026-12-13 起，本仓库与实体 ESP32-S3 保持 `2.26` 基线同步，源码中的 `RID_Workbench/map_picker.h` 已包含设备本地版的扩展离线底图（中国城市、省界／国界概览线、历史地市界线与历史县城）及离线优先搜索功能。上述历史区划与地名仅供离线概览，非现行权威边界或精确定位；原始地图数据的来源与再分发许可说明见 `RID_Workbench/OFFLINE_MAP.md` 与 [2.23 发布说明](docs/releases/2.23.md)。
 
@@ -28,13 +28,13 @@
 
 ## 预编译固件直接烧录
 
-可在 [GitHub Releases (`v2.26`)](https://github.com/HengX019/rid-workbench/releases/tag/v2.26) 下载对应 ESP32-S3 N16R8（16 MB Flash / 8 MB OPI PSRAM）的预编译 `.bin` 固件与 `SHA256SUMS.txt`：
+可在 [GitHub Releases (`v2.28`)](https://github.com/HengX019/rid-workbench/releases/tag/v2.28) 下载对应 ESP32-S3 N16R8（16 MB Flash / 8 MB OPI PSRAM）的预编译 `.bin` 固件与 `SHA256SUMS.txt`：
 
 - **全新空白板单文件整刷**（会清空 `0x9000` NVS 区域并恢复默认热点 `RID-Test-ESP32`）：
-  - 常规 Flash：`esptool --chip esp32s3 --port PORT --baud 460800 write-flash --flash-mode dio --flash-freq 80m --flash-size 16MB 0x0 RID_Workbench_v2.26_ESP32S3_merged.bin`
-  - 若板载 **XMC `20:7018`** Flash（刷原版引导时报 `bootloader_flash: XMC flash startup fail` 循环重启）：改刷 `RID_Workbench_v2.26_ESP32S3_XMC207018_merged.bin`
+  - 常规 Flash：`esptool --chip esp32s3 --port PORT --baud 460800 write-flash --flash-mode dio --flash-freq 80m --flash-size 16MB 0x0 RID_Workbench_v2.28_ESP32S3_merged.bin`
+  - 若板载 **XMC `20:7018`** Flash（刷原版引导时报 `bootloader_flash: XMC flash startup fail` 循环重启）：改刷 `RID_Workbench_v2.28_ESP32S3_XMC207018_merged.bin`
 - **已有板保留 NVS 热点/配置整刷**：分别写入 `0x0`（常规或 XMC 兼容 `bootloader`）、`0x8000`（`partitions`）、`0xe000`（`boot_app0`）与 `0x10000`（`app`），不触碰 `0x9000` NVS 分区。
-- **同分区布局板卡仅升级应用**：只写入 `0x10000 RID_Workbench_v2.26_app.bin`。
+- **同分区布局板卡仅升级应用**：只写入 `0x10000 RID_Workbench_v2.28_app.bin`。
 
 ## 从源码构建固件
 

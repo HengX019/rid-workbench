@@ -210,9 +210,11 @@ String radioSettingsJson(){
 
 void enqueue(const uint8_t *mac, uint8_t source, int rssi, const uint8_t *data, size_t n,
              uint8_t protocol, uint8_t transport, uint8_t channel=0, uint8_t phy=0) {
-  if (!monitoring.load() || !rxQueue || n > rid::MaxPayload ||
-      (protocol ? rid::cnPacketSize(data,n)!=n : !rid::validPayload(data,n))) return;
-  ++rxStages[protocol?CnPayload:AstPayload];
+  if (!monitoring.load() || !rxQueue || n > rid::MaxPayload || protocol > 2) return;
+  if ((protocol == 0 && !rid::validPayload(data, n)) ||
+      (protocol == 1 && rid::cnPacketSize(data, n) != n) ||
+      (protocol == 2 && !rid::validDjiDroneId(data, n))) return;
+  ++rxStages[protocol == 1 ? CnPayload : AstPayload];
   if(!lab::acceptsRssi(rssi,rssiFloor.load())){++filteredReports;return;}
   rid::Frame f{};
   memcpy(f.mac, mac, 6);
@@ -602,13 +604,24 @@ String simulationGeometry() {
   for(unsigned i=0;i<lab::SimModelCount;++i){if(i)out+=',';out+='"';out+=lab::SimModels[i];out+='"';}
   return out+"]";
 }
-String simulationRoster() {
+void sendSimulationRoster() {
+  lastHttpAt=millis();
   uint32_t elapsed=txEnabled && txSimulation?uint32_t(millis()-txStarted):0;
-  String body;body.reserve(44000);
+  lab::SimDevice probe;
+  if(simConfig.count && !lab::simulatedDevice(simConfig,0,elapsed,probe)){
+    sendJson(500,"{\"error\":\"模拟生成失败\"}");return;
+  }
+  server.sendHeader("Cache-Control","no-store");
+  server.sendHeader("Connection","close");
+  server.client().setNoDelay(true);
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200,"application/json; charset=utf-8","");
+  String body;body.reserve(4608);
   body="{\"count\":"+String(simConfig.count)+",\"seed\":"+String(simConfig.seed)+",\"duration\":"+String(simConfig.duration)+simulationGeometry()+",\"elapsedMs\":"+String(elapsed)+
     ",\"timeSynced\":"+(txClock.at(millis()).valid()?"true":"false")+",\"telemetryProfile\":"+telemetryProfileJson()+",\"items\":[";
   for(uint16_t i=0;i<simConfig.count;++i){
-    lab::SimDevice d;if(!lab::simulatedDevice(simConfig,i,elapsed,d))return "{\"error\":\"模拟生成失败\"}";
+    if(!server.client().connected())return;
+    lab::SimDevice d;if(!lab::simulatedDevice(simConfig,i,elapsed,d))break;
     if(i)body+=',';
     body+="{\"index\":"+String(i+1)+",\"sn\":\""+d.flight.uasId+"\",\"model\":\""+d.model+"\",\"operatorId\":\""+d.flight.operatorId+
       "\",\"phase\":\""+lab::simPhaseName(d.phase)+"\",\"opDistM\":"+String(d.opTakeoffDistM,1)+
@@ -617,8 +630,10 @@ String simulationRoster() {
       ",\"speed\":"+String(d.speed,2)+",\"verticalSpeed\":"+String(d.verticalSpeed,2)+",\"heading\":"+String(d.heading,1)+
       ",\"opLat\":"+String(d.flight.opLat,7)+",\"opLon\":"+String(d.flight.opLon,7)+",\"opAlt\":"+String(d.flight.opAltitude,1)+
       ",\"takeoffLat\":"+String(d.takeoffLat,7)+",\"takeoffLon\":"+String(d.takeoffLon,7)+",\"takeoffAlt\":"+String(d.takeoffAltitude,1)+"}";
+    if(body.length()>=4096){server.sendContent(body);body="";delay(1);}
   }
-  return body+"]}";
+  body+="]}";
+  server.sendContent(body);server.sendContent("");lastHttpAt=millis();
 }
 String radioJson() {
   String out=",\"ble5\":"+String(scanning.load()?"true":"false")+",\"bleScanError\":"+String(bleScanError)+
@@ -654,15 +669,37 @@ void sendObservations() {
     const auto identity=rid::broadcastIdentity(d);
     const auto product=rid::productCode(d);
     const char *model=identity.model;
-    char mac[18];
+    char mac[18], bleMacStr[18]{}, wifiMacStr[18]{};
     snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X", d.mac[0],d.mac[1],d.mac[2],d.mac[3],d.mac[4],d.mac[5]);
+    if (d.hasBleMac) snprintf(bleMacStr, sizeof(bleMacStr), "%02X:%02X:%02X:%02X:%02X:%02X", d.bleMac[0],d.bleMac[1],d.bleMac[2],d.bleMac[3],d.bleMac[4],d.bleMac[5]);
+    if (d.hasWifiMac) snprintf(wifiMacStr, sizeof(wifiMacStr), "%02X:%02X:%02X:%02X:%02X:%02X", d.wifiMac[0],d.wifiMac[1],d.wifiMac[2],d.wifiMac[3],d.wifiMac[4],d.wifiMac[5]);
+    const uint8_t sMask = d.sourceMask ? d.sourceMask : (d.source ? 2u : 1u);
+    const char *srcStr = (sMask == 3u) ? "Wi-Fi + BLE" : (sMask == 2u) ? "Wi-Fi" : "BLE";
+    const uint8_t pMask = d.protocolMask ? d.protocolMask : uint8_t(1u << d.protocol);
+    String protoStr;
+    if (pMask & 2u) protoStr += "GB 46750-2025";
+    if (pMask & 1u) { if (protoStr.length()) protoStr += " + "; protoStr += "ASTM"; }
+    if (pMask & 4u) { if (protoStr.length()) protoStr += " + "; protoStr += "DJI DroneID"; }
+    if (!protoStr.length()) protoStr = "ASTM";
+    const uint8_t tMask = d.transportMask ? d.transportMask : uint8_t(1u << d.transport);
+    String trStr;
+    const char *trNames[5] = {"BLE Legacy", "BLE 5", "Wi-Fi Beacon", "Wi-Fi NAN", "DJI Wi-Fi IE"};
+    for (int ti : {2, 3, 4, 1, 0}) {
+      if (tMask & (1u << ti)) { if (trStr.length()) trStr += " + "; trStr += trNames[ti]; }
+    }
+    if (!trStr.length()) trStr = srcStr;
+    const bool hasGb = (pMask & 2u) != 0;
+    const String keyId = d.uasId[0] ? String(d.uasId) : (hasGb && d.cn.uin[0] ? String(d.cn.uin) : String(mac));
     if (i) body += ',';
-    body += "{\"address\":\"" + String(mac) + "\",\"source\":\"" + (d.source ? "Wi-Fi" : "BLE") +
-      "\",\"protocol\":\"" + (d.protocol?"GB 46750-2025":"ASTM") + "\",\"transport\":\"" +
-      (d.transport==0?"BLE Legacy":d.transport==1?"BLE 5":d.transport==2?"Wi-Fi Beacon":"Wi-Fi NAN") +
-      "\",\"rxChannel\":"+String(d.channel)+",\"phy\":"+String(d.phy)+
-      ",\"coordSystem\":\""+(d.protocol?(d.cn.coord_system==0?"WGS-84":d.cn.coord_system==1?"CGCS2000":"未知"):"WGS-84")+
-      "\",\"registration\":\""+escape(d.protocol?d.cn.uin:"")+"\",\"uasId\":\"" + escape(d.uasId) + "\",\"idType\":" + String(d.idType) +
+    body += "{\"id\":\"" + escape(keyId) + "\",\"address\":\"" + String(mac) + "\",\"source\":\"" + String(srcStr) +
+      "\",\"sourceMask\":" + String(sMask) + ",\"protocol\":\"" + protoStr + "\",\"transport\":\"" + trStr +
+      "\",\"rxChannel\":"+String(d.wifiChannel ? d.wifiChannel : d.channel)+",\"phy\":"+String(d.blePhy ? d.blePhy : d.phy)+
+      ",\"bleRssi\":"+((sMask&1u)?String(d.bleRssi):"null")+",\"wifiRssi\":"+((sMask&2u)?String(d.wifiRssi):"null")+
+      ",\"blePackets\":"+String(d.blePackets)+",\"wifiPackets\":"+String(d.wifiPackets)+
+      ",\"bleAddress\":\""+String(bleMacStr)+"\",\"wifiAddress\":\""+String(wifiMacStr)+"\""+
+      ",\"wifiChannel\":"+((sMask&2u)?String(d.wifiChannel):"null")+",\"blePhy\":"+((sMask&1u)?String(d.blePhy):"null")+
+      ",\"coordSystem\":\""+(hasGb?(d.cn.coord_system==0?"WGS-84":d.cn.coord_system==1?"CGCS2000":"未知"):"WGS-84")+
+      "\",\"registration\":\""+escape(hasGb?d.cn.uin:"")+"\",\"uasId\":\"" + escape(d.uasId) + "\",\"idType\":" + String(d.idType) +
       ",\"model\":\"" + escape(model) + "\",\"modelSource\":\"" + identity.source +
       "\",\"modelEditable\":" + "false" +
       ",\"modelCatalogVersion\":\""+rid::ModelCatalogVersion+"\",\"modelCatalogReference\":\""+(identity.catalog?identity.catalog->reference:"")+"\",\"modelCatalogPrefix\":\""+(identity.catalog?identity.catalog->prefix:"")+"\",\"modelVariant\":\""+(identity.catalog?identity.catalog->variant:"")+"\",\"modelCatalogName\":\""+(identity.catalog?identity.catalog->model:"")+"\",\"modelCandidates\":\""+(identity.catalog?identity.catalog->candidates:"")+"\",\"modelConflict\":"+(identity.conflict?"true":"false")+
@@ -685,17 +722,21 @@ void sendObservations() {
       ",\"takeoffLon\":" + (d.takeoffPosition.valid ? String(d.takeoffPosition.lon,7) : "null") +
       ",\"takeoffAge\":" + (d.takeoffPosition.received ? String(uint32_t(now-d.takeoffPosition.seen)/1000) : String(-1)) +
       ",\"takeoffCoordSystem\":\"" + (d.takeoffPosition.coordSystem==0?"WGS-84":d.takeoffPosition.coordSystem==1?"CGCS2000":"未知") + "\"" +
-      ",\"operatorLocationType\":"+(d.systemReceived?(d.protocol?(int(d.cn.gcs_pos_type)<=1?String(int(d.cn.gcs_pos_type)):String("null")):String(d.operatorLocationType)):"null")+
-      ",\"gcsAltitude\":"+(d.protocol && d.hasGcsAltitude?String(d.cn.gcs_alt,1):"null")+
+      ",\"homeLat\":" + (d.homePosition.valid ? String(d.homePosition.lat,7) : "null") +
+      ",\"homeLon\":" + (d.homePosition.valid ? String(d.homePosition.lon,7) : "null") +
+      ",\"homeAge\":" + (d.homePosition.received ? String(uint32_t(now-d.homePosition.seen)/1000) : String(-1)) +
+      ",\"homeCoordSystem\":\"" + (d.homePosition.coordSystem==0?"WGS-84":d.homePosition.coordSystem==1?"CGCS2000":"未知") + "\"" +
+      ",\"operatorLocationType\":"+(d.systemReceived?(hasGb?(int(d.cn.gcs_pos_type)<=1?String(int(d.cn.gcs_pos_type)):String("null")):String(d.operatorLocationType)):"null")+
+      ",\"gcsAltitude\":"+(hasGb && d.hasGcsAltitude?String(d.cn.gcs_alt,1):"null")+
       ",\"speed\":"+(d.hasSpeed?String(d.speed,2):"null")+
       ",\"heading\":"+(d.hasHeading?String(d.heading,1):"null")+
       ",\"verticalSpeed\":"+(d.hasVerticalSpeed?String(d.verticalSpeed,2):"null")+
       ",\"relativeAltitude\":"+(d.hasRelativeAltitude?String(d.relativeAltitude,1):"null")+
       ",\"pressureAltitude\":"+(d.hasPressureAltitude?String(d.pressureAltitude,1):"null")+
-      ",\"cnPackets\":"+String(d.cnPackets)+",\"cnVersion\":"+(d.protocol?String(d.cnVersion):"null")+
+      ",\"cnPackets\":"+String(d.cnPackets)+",\"cnVersion\":"+(hasGb?String(d.cnVersion):"null")+
       ",\"flightStatus\":"+String(d.flightStatus)+
-      ",\"droneClass\":"+(d.protocol?String(int(d.cn.drone_class)):"null")+
-      ",\"timestampMs\":"+(d.protocol?String((unsigned long long)d.cn.timestamp_ms):"null")+"}";
+      ",\"droneClass\":"+(hasGb?String(int(d.cn.drone_class)):"null")+
+      ",\"timestampMs\":"+(hasGb?String((unsigned long long)d.cn.timestamp_ms):"null")+"}";
     if(body.length()>=4096){server.sendContent(body);body="";delay(1);}
   }
   body += "],\"receiver\":{\"region\":\"CN\",\"standard\":\"GB 46750-2025\",\"wifi24\":true,\"wifi58\":false,\"ble5\":true,\"brandAllowlist\":false},\"diagnostics\":";body+=captureSummary();body+=",\"tx\":"; body += txJson(); body += '}';
@@ -704,7 +745,7 @@ void sendObservations() {
 void sendDiagnostics() {
   lastHttpAt=millis();server.client().setNoDelay(true);server.sendHeader("Cache-Control","no-store");
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);server.send(200,"application/json; charset=utf-8","");
-  server.sendContent(String("{\"version\":\"2.26\",\"capture\":")+captureSummary()+
+  server.sendContent(String("{\"version\":\"2.28\",\"capture\":")+captureSummary()+
     ",\"bleReports\":"+String(bleReports.load())+",\"bleExtendedReports\":"+String(bleExtendedReports.load())+
     ",\"wifiReports\":"+String(wifiReports.load())+",\"bleScanError\":"+String(bleScanError)+
     ",\"wifiScanError\":"+String(wifiScanError)+",\"fragmentDiscards\":"+String(fragments.discarded)+",\"fragmentTruncations\":"+String(fragments.truncated)+
@@ -744,7 +785,7 @@ void onPost(const char *path, WebServer::THandlerFunction handler) {
 }
 void configureWeb() {
   server.on("/api/health",HTTP_GET,[](){
-    sendJson(200,String("{\"version\":\"2.26\",\"uptimeMs\":")+String(millis())+
+    sendJson(200,String("{\"version\":\"2.28\",\"uptimeMs\":")+String(millis())+
       ",\"heap\":"+String(ESP.getFreeHeap())+",\"minHeap\":"+String(ESP.getMinFreeHeap())+
       ",\"largestBlock\":"+String(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT))+
       ",\"localOnlyDhcp\":"+(localOnlyDhcp?"true":"false")+",\"apDisconnects\":"+String(apDisconnects)+"}");
@@ -807,29 +848,29 @@ void configureWeb() {
     sendObservations();
   });
   server.on("/api/tx", HTTP_GET, []() { sendJson(200, txJson()); });
-  server.on("/api/simulation",HTTP_GET,[](){sendJson(200,simulationRoster());});
+  server.on("/api/simulation",HTTP_GET,[](){sendSimulationRoster();});
   server.on("/map-picker.js",HTTP_GET,[](){server.sendHeader("Cache-Control","no-store");server.send_P(200,"application/javascript; charset=utf-8",MAP_PICKER_JS);});
   onPost("/api/simulation/config",[](){
     if(txEnabled || bleTxActive() || txWifi){sendJson(409,"{\"error\":\"请先停止发射，再应用选点\"}");return;}
     lab::SimConfig next=simConfig;double lat,lon,count,model,rad=double(simConfig.radiusM);
     if(!lab::number(server.arg("lat").c_str(),-85,85,lat) ||
        !lab::number(server.arg("lon").c_str(),-180,180,lon) ||
-       !lab::number(server.arg("count").c_str(),1,100,count) || count!=floor(count) || !lab::validSimCount(uint16_t(count)) ||
-       (server.hasArg("radiusM") && (!lab::number(server.arg("radiusM").c_str(),500,20000,rad) || rad!=floor(rad) || !lab::validSimRadius(uint32_t(rad)))) ||
+       !lab::number(server.arg("count").c_str(),1,200,count) || count!=floor(count) || !lab::validSimCount(uint16_t(count)) ||
+       (server.hasArg("radiusM") && (!lab::number(server.arg("radiusM").c_str(),lab::SimMinRadiusM,lab::SimMaxRadiusM,rad) || rad!=floor(rad) || !lab::validSimRadius(uint32_t(rad)))) ||
        !lab::number(server.arg("model").c_str(),-1,lab::SimModelCount-1,model) || model!=floor(model)){
-      sendJson(400,"{\"error\":\"请填写有效的中心坐标，数量支持 1/10/20/50/100，半径支持 500 m–20 km\"}");return;
+      sendJson(400,"{\"error\":\"请填写有效的中心坐标，数量支持 1/10/20/50/100/200，半径支持 100 m–50 km\"}");return;
     }
     next.centerLat=lat;next.centerLon=lon;next.count=uint16_t(count);next.radiusM=uint32_t(rad);next.model=int8_t(model);
     next.seed=esp_random();if(!next.seed)next.seed=1;
     if(!lab::valid(next)){sendJson(400,"{\"error\":\"模拟配置无效\"}");return;}
     simConfig=next;simWifiCursor={};simBleCursor={};simFailures=0;
-    sendJson(200,simulationRoster());
+    sendSimulationRoster();
   });
   onPost("/api/simulation/regenerate",[](){
     if(txEnabled || bleTxActive() || txWifi){sendJson(409,"{\"error\":\"请先停止发射，再生成新的一批设备\"}");return;}
     simConfig.seed=esp_random();if(!simConfig.seed)simConfig.seed=1;
     simWifiCursor={};simBleCursor={};simFailures=0;
-    sendJson(200,simulationRoster());
+    sendSimulationRoster();
   });
   onPost("/api/simulation/start",[](){
     lab::SimConfig next=simConfig;double duration=0,seed=0;
@@ -1061,7 +1102,7 @@ void probe(void *) {
 
 void setup() {
   Serial.begin(115200);initializeStatusLed();delay(600);
-  Serial.printf("\nRID Workbench 2.26 | flash=%u psram=%u reset=%d\n", ESP.getFlashChipSize(), ESP.getPsramSize(), int(esp_reset_reason()));
+  Serial.printf("\nRID Workbench 2.28 | flash=%u psram=%u reset=%d\n", ESP.getFlashChipSize(), ESP.getPsramSize(), int(esp_reset_reason()));
   pinMode(0, INPUT_PULLUP);
   rxQueue = xQueueCreate(48, sizeof(rid::Frame));
   if (!rxQueue) { Serial.println("FATAL: receive queue allocation failed"); return; }
@@ -1162,7 +1203,7 @@ void loop() {
       txEnabled, bleTxActive(), txWifi, (unsigned long)bleReports.load(), (unsigned long)wifiReports.load(), (unsigned long)bleExtendedReports.load(), (unsigned long)bleCodedReports.load(), (unsigned long)sweeps, wifiScanError, (unsigned long)wifiChannelMask.load());
     if (c == 'i') Serial.printf("SIM mode=%d wifiDevices=%u bleDevices=%u wifiFrames=%lu bleSlots=%lu wifiCycles=%lu bleCycles=%lu wifiCycleMs=%lu bleCycleMs=%lu failures=%lu\n",
       txSimulation,simWifiCursor.unique,simBleCursor.unique,(unsigned long)simWifiCursor.slots,(unsigned long)simBleCursor.slots,(unsigned long)simWifiCursor.cycles,(unsigned long)simBleCursor.cycles,(unsigned long)simWifiCursor.lastCycleMs,(unsigned long)simBleCursor.lastCycleMs,(unsigned long)simFailures);
-    if(c=='i')Serial.println(String("VERSION 2.26 catalog=")+rid::ModelCatalogVersion+" prefixes="+String(sizeof(rid::SerialModels)/sizeof(rid::SerialModels[0])));
+    if(c=='i')Serial.println(String("VERSION 2.28 catalog=")+rid::ModelCatalogVersion+" prefixes="+String(sizeof(rid::SerialModels)/sizeof(rid::SerialModels[0])));
     if(c=='i')Serial.println(String("RECEPTION ")+receptionProgress());
     if(c=='i')Serial.println(String("RADIO " )+radioSettingsJson());
     if(c=='i')Serial.printf("LED pin=%u mode=%s on=%d periodMs=2000\n",statusLedPin,lab::ledModeName(statusLed.mode),appliedLed.r || appliedLed.g);

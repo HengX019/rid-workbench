@@ -4,27 +4,29 @@
 #include <stdio.h>
 
 namespace lab {
-constexpr uint16_t SimCount = 100;
+constexpr uint16_t SimCount = 200;
+constexpr uint32_t SimMinRadiusM = 100, SimMaxRadiusM = 50000;
 constexpr double SimRadius = 10000.0, SimPi = 3.14159265358979323846, SimEarth = 6378137.0;
 constexpr double SimMaxPilotRange = 10000.0; // Every aircraft stays within +-10 km of its controller.
 // Single slot per active drone per cycle (operator / takeoff alternate across cycles):
-// 100 drones -> ~0.8 s Wi-Fi cycle (~1.25 Hz), ~3.5 s BLE 5 cycle.
-constexpr uint32_t SimWifiSlotMs = 8, SimBleSlotMs = 35;
-// Wire labels fit Self-ID's 23-byte field including the explicit SIM| prefix.
-constexpr const char *SimModels[] = {"mini5pro","air3s","mavic4pro","antigravitya1",
-  "evolite","mini4pro","air3","mavic3pro","evoiipro","avata2",
-  "avata360","mavic3","litox1","lito1","neo2",
-  "neo","mini3pro","mavic3classic","air2s","avata"};
+// 200 drones -> ~1.6 s Wi-Fi cycle, ~5.0 s BLE 5 cycle; 100 drones -> ~0.8 s Wi-Fi, ~2.5 s BLE 5.
+constexpr uint32_t SimWifiSlotMs = 8, SimBleSlotMs = 25;
+// Mainland China active models with verified 20-char factory SN prefixes recognized across domestic detectors.
+constexpr const char *SimModels[] = {"mini5pro","mavic4pro","air3s","flip","neo",
+  "mini4pro","mini4k","mini3","air3","air2s",
+  "mavicair2","avata2","mavic3pro","mavic3classic","mavic3",
+  "inspire3","matrice4t","matrice30t","mavic3e","antigravitya1"};
 constexpr uint8_t SimModelCount = sizeof(SimModels)/sizeof(SimModels[0]);
 inline bool knownSimModel(const char *s) { for(auto name:SimModels)if(!strcmp(name,s))return true;return false; }
 inline const char *simModelPrefix(const char *model) {
+  if(!strcmp(model,"mavicair2"))return "1581F3N3";
   for(const auto &entry:rid::SerialModels)
     if(entry.model[0] && !strcmp(entry.model,model))return entry.prefix;
   return nullptr;
 }
-inline bool validSimCount(uint16_t n) { return n==1 || n==10 || n==20 || n==50 || n==100; }
+inline bool validSimCount(uint16_t n) { return n==1 || n==10 || n==20 || n==50 || n==100 || n==200; }
 inline bool validSimRadius(uint32_t r) {
-  return r==500 || r==1000 || r==2000 || r==5000 || r==10000 || r==15000 || r==20000;
+  return r >= SimMinRadiusM && r <= SimMaxRadiusM;
 }
 enum class SimPhase : uint8_t {
   Ground = 0, Takeoff = 1, Cruise = 2, Hover = 3, Return = 4, Landing = 5, Landed = 6, Off = 7
@@ -44,7 +46,7 @@ inline const char *simPhaseName(SimPhase p) {
 }
 struct SimConfig {
   uint32_t seed = 1;
-  uint16_t duration = 60, count = 100;
+  uint16_t duration = 60, count = 200;
   uint32_t radiusM = 10000;
   double centerLat = 31.2300, centerLon = 121.4700;
   int8_t model = -1; // -1 = balanced, seed-shuffled model labels
@@ -60,8 +62,8 @@ inline bool valid(const SimConfig &c) {
 // Radio schedulers skip drones before simOnlineMs and after SimPhase::Off.
 inline uint32_t simOnlineSpanMs(const SimConfig &c) {
   if (c.count <= 1) return 0;
-  const double target = c.count <= 20 ? double(c.count) * 180.0 : 10000.0;
-  return uint32_t(fmin(target, double(c.duration) * 160.0));
+  const double target = c.count <= 20 ? double(c.count) * 180.0 : (c.count <= 100 ? 10000.0 : 10800.0);
+  return uint32_t(fmin(target, double(c.duration) * 180.0));
 }
 inline uint32_t simOnlineMs(const SimConfig &c, uint16_t index) {
   if (c.count <= 1 || index == 0) return 0;
@@ -201,20 +203,20 @@ inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elaps
   simFillAlnum(idRng, opTail, 13);
   snprintf(d.flight.operatorId, sizeof(d.flight.operatorId), "%s%s", opPfx, opTail);
 
-  // Coprime permutation of 0..99: twenty models each occur five times in mixed fleets.
-  const unsigned model = cfg.model < 0 ? (((index * 37 + seed % 100) % 100) % SimModelCount) : unsigned(cfg.model);
+  // Coprime permutation across SimModelCount (gcd(37, 20) == 1): balanced representation in 20/50/100/200 fleets.
+  const unsigned model = cfg.model < 0 ? unsigned((uint32_t(index) * 37u + seed % SimModelCount) % SimModelCount) : unsigned(cfg.model);
   snprintf(d.model, sizeof(d.model), "%s", SimModels[model]);
   char snTail[13];
   simFillAlnum(idRng, snTail, 12);
   if (const char *prefix = simModelPrefix(d.model))
     snprintf(d.flight.uasId, sizeof(d.flight.uasId), "%s%s", prefix, snTail);
   else
-    snprintf(d.flight.uasId, sizeof(d.flight.uasId), "UAS4%s", snTail);
+    snprintf(d.flight.uasId, sizeof(d.flight.uasId), "1581F9DE%s", snTail);
 
-  // Natural pilot distribution inside configurable radiusM:
+  // Natural pilot distribution inside configurable radiusM (100 m .. 50 km):
   // 7 scenic hotspots (~65%) + organic scatter (~35%), scaled cleanly to cfg.radiusM.
   const double areaR = double(cfg.radiusM);
-  const double pilotMaxR = fmax(50.0, areaR * 0.88);
+  const double pilotMaxR = fmax(12.0, fmin(areaR * 0.88, areaR - 22.0));
   SimRng globalRng(seed, 0xA11CEu);
   constexpr int ClusterCount = 7;
   double clusterE[ClusterCount]{}, clusterN[ClusterCount]{}, clusterSpread[ClusterCount]{};
@@ -308,23 +310,24 @@ inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elaps
   const double airBudget = fmax(12.0, targetEndFlight - tLift - tLandHold - landEst - tDisarmGround);
 
   // Pick a realistic target building position within +-10 km of controller, inside areaR, and reachable in airBudget.
-  const double maxShootRange = fmin(SimMaxPilotRange * 0.92, fmin(areaR * 0.48, airBudget * cruiseSpeed * 0.17));
-  const double bldgDistMin = fmin(fmax(95.0, tClimbCont * 3.8 + 45.0), fmax(58.0, maxShootRange * 0.72));
-  const double bldgDistMax = fmax(bldgDistMin + 18.0, fmin(1600.0, maxShootRange));
+  const double maxShootRange = fmin(SimMaxPilotRange * 0.92, fmin(areaR * 0.50, airBudget * cruiseSpeed * 0.17));
+  const double minDesired = fmin(95.0, fmax(24.0, areaR * 0.25));
+  const double bldgDistMin = fmin(fmax(minDesired, fmin(areaR * 0.32, tClimbCont * 3.8 + 20.0)), fmax(22.0, maxShootRange * 0.72));
+  const double bldgDistMax = fmax(bldgDistMin + fmin(18.0, areaR * 0.10), fmin(1600.0, maxShootRange));
   const double bldgDist = rng.range(bldgDistMin, bldgDistMax);
   // Point generally inward if pilot is near the outer boundary of areaR so the whole shoot stays inside areaR.
   double bldgAz = rng.range(0.0, 2.0 * SimPi);
-  if (hypot(opE, opN) > areaR * 0.55) {
-    bldgAz = atan2(-opE, -opN) + rng.range(-1.15, 1.15);
+  if (hypot(opE, opN) > areaR * 0.50) {
+    bldgAz = atan2(-opE, -opN) + rng.range(-1.05, 1.05);
   }
   double bldgE = toE + bldgDist * sin(bldgAz);
   double bldgN = toN + bldgDist * cos(bldgAz);
 
-  // Orbit geometry around the target building: radius 24..72 m, keeping orbit entry clearly away from takeoff.
-  const double maxOrbitR = fmin(72.0, fmin(areaR * 0.16, bldgDist * 0.38));
-  const double minOrbitR = fmin(24.0, fmax(15.0, maxOrbitR * 0.55));
-  const double orbitR = rng.range(minOrbitR, fmax(minOrbitR + 4.0, maxOrbitR));
-  const double safeArea = fmax(50.0, areaR - orbitR - 20.0);
+  // Orbit geometry around the target building: radius scales cleanly for small custom radii (100 m..50 km).
+  const double maxOrbitR = fmin(72.0, fmin(areaR * 0.14, bldgDist * 0.38));
+  const double minOrbitR = fmin(24.0, fmax(8.0, maxOrbitR * 0.55));
+  const double orbitR = rng.range(minOrbitR, fmax(minOrbitR + 2.5, maxOrbitR));
+  const double safeArea = fmax(10.0, areaR - orbitR - 4.0);
   const double rBldgArea = hypot(bldgE, bldgN);
   if (rBldgArea > safeArea && rBldgArea > 1e-3) {
     bldgE *= safeArea / rBldgArea;
@@ -441,11 +444,13 @@ inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elaps
 
         // Cinematic linear pass / pull-back / reverse side-track around the building
         const double shotAngle = atan2(prevN - bldgN, prevE - bldgE) + (rng.unit() < 0.5 ? 1.0 : -1.0) * rng.range(0.85, 1.95);
-        const double shotR = rng.range(orbitR * 0.85, fmin(orbitR * 2.4, fmax(orbitR + 40.0, areaR * 0.25)));
+        const double shotMaxR = fmax(orbitR * 1.15, fmin(orbitR * 2.4, areaR * 0.25));
+        const double shotR = rng.range(orbitR * 0.85, shotMaxR);
         double nextE = bldgE + shotR * cos(shotAngle);
         double nextN = bldgN + shotR * sin(shotAngle);
+        const double clampArea = fmax(12.0, areaR - 5.0);
         const double rnArea = hypot(nextE, nextN);
-        if (rnArea > areaR - 20.0 && rnArea > 1e-3) { nextE *= (areaR - 20.0) / rnArea; nextN *= (areaR - 20.0) / rnArea; }
+        if (rnArea > clampArea && rnArea > 1e-3) { nextE *= clampArea / rnArea; nextN *= clampArea / rnArea; }
         const double rnOp = hypot(nextE - opE, nextN - opN);
         if (rnOp > SimMaxPilotRange - 50.0 && rnOp > 1e-3) {
           nextE = opE + (nextE - opE) * ((SimMaxPilotRange - 50.0) / rnOp);
@@ -548,7 +553,7 @@ inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elaps
   d.flight.verticalSpeed = d.verticalSpeed;
   d.flight.heading = d.heading;
 
-  const uint8_t mac[6] = {0x02, uint8_t(seed >> 16), uint8_t(seed >> 8), uint8_t(seed), 0x53, uint8_t(index)};
+  const uint8_t mac[6] = {0x02, uint8_t(seed >> 16), uint8_t(seed >> 8), uint8_t(seed ^ (index >> 8)), 0x53, uint8_t(index)};
   memcpy(d.wifiMac, mac, 6);
   memcpy(d.bleMac, mac, 6);
   d.bleMac[0] = 0xC2;
