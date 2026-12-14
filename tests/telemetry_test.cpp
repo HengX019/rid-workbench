@@ -109,13 +109,21 @@ static void fleetTests() {
           for(const uint8_t *pack:{ble+6,wifi+7}){
             ODID_UAS_Data decoded;odid_initUasData(&decoded);assert(decodeMessagePack(&decoded,reinterpret_cast<const ODID_MessagePack_encoded *>(pack))==ODID_SUCCESS);
             assert(decoded.LocationValid && decoded.SystemValid && decoded.SelfIDValid);
-            const auto &p=decoded.Location;accuracy(p);assert(p.Status==expectStatus);
+            const auto &p=decoded.Location;
+            assert(p.HorizAccuracy>=ODID_HOR_ACC_30_METER && p.HorizAccuracy<=ODID_HOR_ACC_1_METER);
+            assert(p.VertAccuracy>=ODID_VER_ACC_10_METER && p.VertAccuracy<=ODID_VER_ACC_1_METER);
+            assert(p.BaroAccuracy==ODID_VER_ACC_10_METER || p.BaroAccuracy==ODID_VER_ACC_3_METER);
+            assert(p.SpeedAccuracy>=ODID_SPEED_ACC_3_METERS_PER_SECOND && p.SpeedAccuracy<=ODID_SPEED_ACC_0_3_METERS_PER_SECOND);
+            assert(p.TSAccuracy>=ODID_TIME_ACC_0_1_SECOND && p.TSAccuracy<=ODID_TIME_ACC_0_3_SECOND);
+            assert(p.HeightType==ODID_HEIGHT_REF_OVER_TAKEOFF);
+            assert(p.Status==expectStatus);
             near(p.Height,d.flight.altitude-d.takeoffAltitude,0.251);near(p.AltitudeGeo,d.flight.altitude,0.251);
+            near(p.AltitudeBaro,d.pressureAltitude,0.251);
             near(p.SpeedHorizontal,d.speed,0.126);near(p.SpeedVertical,d.verticalSpeed,0.251);
             double angle=fabs(p.Direction-d.heading);assert(fmin(angle,360-angle)<=0.501);
             near(p.TimeStamp,clock.at(elapsed).seconds,0.001);
             assert(decoded.System.Timestamp==clock.at(elapsed).since2019);
-            assert(decoded.System.OperatorLocationType==(takeoff?ODID_OPERATOR_LOCATION_TYPE_TAKEOFF:ODID_OPERATOR_LOCATION_TYPE_FIXED));
+            assert(decoded.System.OperatorLocationType==(takeoff?ODID_OPERATOR_LOCATION_TYPE_TAKEOFF:ODID_OPERATOR_LOCATION_TYPE_LIVE_GNSS));
             near(decoded.System.OperatorLatitude,takeoff?d.takeoffLat:d.flight.opLat,1e-7);
             assert(strncmp(decoded.SelfID.Desc,"SIM|",4)==0);++packets;
           }
@@ -209,9 +217,9 @@ static void realismTests() {
       assert(lab::simulatedDevice(c,i,sec*1000u+200u,next200));
       seenPhase[int(cur.phase)]++;
       assert(cur.flight.height>=0.0f && cur.flight.height<=125.0f);
-      assert(cur.speed>=0.0f && cur.speed<=18.0f);
-      assert(cur.verticalSpeed>=-6.0f && cur.verticalSpeed<=7.0f);
-      if(cur.phase==lab::SimPhase::Hover){ assert(cur.speed==0.0f && cur.verticalSpeed==0.0f && cur.flight.height>=19.9f); }
+      assert(cur.speed>=0.0f && cur.speed<=20.0f);
+      assert(cur.verticalSpeed>=-7.0f && cur.verticalSpeed<=7.5f);
+      if(cur.phase==lab::SimPhase::Hover){ assert(cur.speed<=1.8f && fabs(cur.verticalSpeed)<=0.8f && cur.flight.height>=12.0f); }
       if(cur.phase==lab::SimPhase::Ground || cur.phase==lab::SimPhase::Landed || cur.phase==lab::SimPhase::Off){
         assert(cur.flight.height==0.0f && cur.speed==0.0f && cur.verticalSpeed==0.0f);
       }
@@ -394,7 +402,7 @@ static void protocolDepthTests() {
     rid::wifiFrame(beacon, n, [&](const uint8_t *p, size_t len, uint8_t proto, uint8_t tr, const rid::FrameMeta &meta) {
       ++cnt;
       assert(proto == 0 && tr == 2 && meta.hasCounter && meta.counter == 10);
-      assert(strcmp(meta.ssid, "RID-SIMULATED") == 0);
+      assert(strcmp(meta.ssid, sd.beaconSsid) == 0);
       assert(meta.oui[0] == 0xFA && meta.oui[1] == 0x0B && meta.oui[2] == 0xBC);
       rid::Frame f{}; memcpy(f.mac, sd.wifiMac, 6); f.source = 1; f.protocol = proto; f.transport = tr;
       f.channel = 6; f.rssi = -55; f.received = 15000; f.length = uint16_t(len);
@@ -405,7 +413,7 @@ static void protocolDepthTests() {
     });
     assert(cnt == 1 && tab.count == 1);
     assert(tab.devices[0].astmVersionMask == 2u); // 0xF1 (GB 42590-2023)
-    assert(strcmp(tab.devices[0].ssid, "RID-SIMULATED") == 0);
+    assert(strcmp(tab.devices[0].ssid, sd.beaconSsid) == 0);
     assert(tab.devices[0].lastRawLen == 64 && tab.devices[0].lastRawTotal == 128);
   }
 
@@ -429,7 +437,8 @@ static void protocolDepthTests() {
     assert((tab.devices[0].protocolMask & 3u) == 3u);
     assert((tab.devices[0].astmVersionMask & 4u) != 0); // 0xF2
     assert(tab.devices[0].cnPackets == 1 && tab.devices[0].cn.timestamp_ms == tNow.unixMs);
-    assert(tab.devices[0].accuracyReceived && tab.devices[0].horizAcc == 10 && tab.devices[0].vertAcc == 5);
+    assert(tab.devices[0].accuracyReceived && tab.devices[0].horizAcc >= 9 && tab.devices[0].horizAcc <= 12);
+    assert(tab.devices[0].hasPressureAltitude && fabs(tab.devices[0].pressureAltitude - sd.pressureAltitude) < 0.6f);
     assert(tab.devices[0].gbFlags[0] == 0xFF); // 0xFF when op_category optional bit set
 
     // Also feed Wi-Fi GB 46750 beacon with counter=10, then counter=13 -> counterGaps == 2 (not affected by BLE counter=7!)
@@ -496,4 +505,108 @@ static void protocolDepthTests() {
   }
   std::puts("PASS protocol_depth: F3411-22a/GB42590/GB46750/Dual TX+RX, dual Basic ID, Auth Type 2, System area/cls, counter gaps & raw HEX");
 }
-int main(){timeTests();configTests();singleTests();fleetTests();realismTests();rxMergeAndDjiTests();protocolDepthTests();}
+static void antiSpoofRealismTests() {
+  // 1) Monotonic cross-hour clock & Location/System/GB46750 epoch coherence
+  {
+    lab::BroadcastClock clk;
+    constexpr uint64_t hour = 1793725200000ULL; // exact UTC hour boundary
+    assert(clk.sync(hour + 3599820ULL, 1000));
+    uint64_t prevMs = 0;
+    for (uint32_t dt : {0u, 100u, 200u, 300u, 1100u}) {
+      const auto t = clk.at(1000 + dt);
+      assert(t.valid() && t.unixMs >= prevMs);
+      prevMs = t.unixMs;
+      assert(uint32_t(floor(t.seconds)) == (t.since2019 % 3600u));
+      assert(uint64_t(t.since2019) + 1546300800ULL == t.unixMs / 1000ULL);
+    }
+    // Small backward browser resync (<10 s) must be clamped so timestamps never regress
+    assert(clk.sync(prevMs - 400ULL, 2200));
+    assert(clk.at(2200).unixMs >= prevMs);
+  }
+
+  // 2) Dynamic accuracy variation, Baro-Geo physical consistency, non-zero C1 hover drift,
+  //    live operator motion, 7-class model kinematics, and real DJI IEEE MAC OUIs
+  lab::SimConfig cfg; cfg.count = 200; cfg.duration = 120; cfg.seed = 0x2300BEEFu;
+  std::set<uint8_t> horizAccs, vertAccs, speedAccs, timeAccs;
+  std::set<std::string> djiOuiSet = {"60:60:1F","34:D2:62","48:1C:B9","04:A8:5A","E4:7A:2C","58:B8:58","D0:B3:3F"};
+  int hoverMovingCount = 0, walkingPilotCount = 0, hiddenSsidCount = 0, namedSsidCount = 0;
+  double maxBaroRateErr = 0.0;
+  double neoMaxSpd = 0.0, inspireMaxSpd = 0.0;
+
+  for (uint16_t i = 0; i < cfg.count; ++i) {
+    lab::SimDevice d0{}; assert(lab::simulatedDevice(cfg, i, 0, d0));
+    char ouiStr[12];
+    snprintf(ouiStr, sizeof(ouiStr), "%02X:%02X:%02X", d0.wifiMac[0], d0.wifiMac[1], d0.wifiMac[2]);
+    assert((d0.wifiMac[0] & 1u) == 0); // unicast Wi-Fi MAC
+    assert((d0.bleMac[0] & 0xC0u) == 0xC0u); // BLE static random address
+    if (strncmp(d0.model, "antigravity", 11) != 0) assert(djiOuiSet.count(ouiStr) == 1);
+    assert(strcmp(d0.beaconSsid, "RID-SIMULATED") != 0);
+    if (!d0.beaconSsid[0]) ++hiddenSsidCount; else ++namedSsidCount;
+
+    bool sawHoverMotion = false;
+    double maxOpMove = 0.0, maxSpd = 0.0;
+    for (uint32_t sec = 5; sec <= 105; sec += 5) {
+      lab::SimDevice d1{}, d2{};
+      assert(lab::simulatedDevice(cfg, i, sec * 1000u, d1));
+      assert(lab::simulatedDevice(cfg, i, sec * 1000u + 200u, d2));
+      horizAccs.insert(d1.accuracy.horiz);
+      vertAccs.insert(d1.accuracy.vert);
+      speedAccs.insert(d1.accuracy.speed);
+      timeAccs.insert(d1.accuracy.time);
+      if (d1.speed > maxSpd) maxSpd = d1.speed;
+      if (d1.phase == lab::SimPhase::Hover && d1.speed > 0.05f) sawHoverMotion = true;
+      const double opMove = haversineM(d0.flight.opLat, d0.flight.opLon, d1.flight.opLat, d1.flight.opLon);
+      if (opMove > maxOpMove) maxOpMove = opMove;
+      // Barometric altitude tracks vertical velocity closely with a steady local QNH offset
+      assert(fabs(d1.pressureAltitude - d1.flight.altitude) <= 22.0f);
+      if (d1.phase != lab::SimPhase::Ground && d1.phase != lab::SimPhase::Landed && d1.phase != lab::SimPhase::Off &&
+          d2.phase == d1.phase) {
+        const double baroVz = (d2.pressureAltitude - d1.pressureAltitude) / 0.2;
+        const double err = fabs(baroVz - 0.5 * (d1.verticalSpeed + d2.verticalSpeed));
+        if (err > maxBaroRateErr) maxBaroRateErr = err;
+      }
+    }
+    if (sawHoverMotion) ++hoverMovingCount;
+    if (maxOpMove >= 3.0) ++walkingPilotCount;
+    if (!strcmp(d0.model, "neo") && maxSpd > neoMaxSpd) neoMaxSpd = maxSpd;
+    if (!strcmp(d0.model, "inspire3") && maxSpd > inspireMaxSpd) inspireMaxSpd = maxSpd;
+  }
+  assert(horizAccs.size() >= 3 && vertAccs.size() >= 2 && speedAccs.size() >= 2 && timeAccs.size() >= 2);
+  assert(hoverMovingCount >= 100);
+  assert(walkingPilotCount >= 100);
+  assert(hiddenSsidCount > 80 && namedSsidCount > 30);
+  assert(maxBaroRateErr <= 0.15);
+  assert(inspireMaxSpd > neoMaxSpd + 2.5);
+
+  // 3) Per-aircraft continuous +1 Message Counter & RF timing jitter
+  lab::SimCursor cur{};
+  rid::Table tab;
+  lab::SimDevice sd{}; assert(lab::simulatedDevice(cfg, 7, 15000, sd));
+  for (int k = 0; k < 10; ++k) {
+    lab::SimMessages sm; assert(sm.build(sd, false, lab::BroadcastClock::fromUnixMs(1793725200000ULL + k * 1000ULL)));
+    uint8_t beacon[256]{};
+    const uint8_t cnt = cur.nextCounter(7, false);
+    assert(cnt == uint8_t(k));
+    const size_t n = lab::simulatedBeacon(beacon, sizeof(beacon), sd, sm, cnt, 15000 + k * 1000u, 6);
+    rid::wifiFrame(beacon, n, [&](const uint8_t *p, size_t len, uint8_t proto, uint8_t tr, const rid::FrameMeta &meta) {
+      rid::Frame f{}; memcpy(f.mac, sd.wifiMac, 6); f.source = 1; f.protocol = proto; f.transport = tr;
+      f.channel = 6; f.rssi = -55; f.received = 15000 + k * 1000u; f.length = uint16_t(len);
+      f.hasCounter = meta.hasCounter; f.counter = meta.counter;
+      memcpy(f.oui, meta.oui, 3); memcpy(f.ssid, meta.ssid, sizeof(f.ssid));
+      memcpy(f.payload, p, len);
+      assert(tab.accept(f));
+    });
+  }
+  assert(tab.count == 1 && tab.devices[0].counterGaps == 0u && tab.devices[0].lastCounter == 9u);
+
+  std::set<uint32_t> wifiSlots, bleSlots;
+  for (uint32_t e = 0; e < 32; ++e) {
+    wifiSlots.insert(lab::simJitteredSlotMs(cfg, false, 200, e));
+    bleSlots.insert(lab::simJitteredSlotMs(cfg, true, 200, e));
+  }
+  assert(wifiSlots.size() >= 4 && bleSlots.size() >= 6);
+  std::printf("PASS anti_spoof_realism: accH=%zu/%zu/%zu/%zu, hoverDrift=%d/200, walkPilots=%d/200, baroErr=%.3f, neo=%.1f<inspire=%.1fm/s, hiddenSSID=%d/%d\n",
+    horizAccs.size(), vertAccs.size(), speedAccs.size(), timeAccs.size(),
+    hoverMovingCount, walkingPilotCount, maxBaroRateErr, neoMaxSpd, inspireMaxSpd, hiddenSsidCount, namedSsidCount);
+}
+int main(){timeTests();configTests();singleTests();fleetTests();realismTests();rxMergeAndDjiTests();protocolDepthTests();antiSpoofRealismTests();}

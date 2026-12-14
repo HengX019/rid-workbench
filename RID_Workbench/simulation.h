@@ -83,11 +83,22 @@ inline uint32_t simSlotMs(const SimConfig &c, bool ble, uint16_t activeCount = 0
   const uint32_t target = 1000 / (n < 4 ? 4 : n);
   return target > minimum ? target : minimum;
 }
+inline uint32_t simJitteredSlotMs(const SimConfig &c, bool ble, uint16_t activeCount, uint32_t entropy) {
+  const uint32_t base = simSlotMs(c, ble, activeCount);
+  // Hardware-like micro-jitter (Wi-Fi: -2..+4 ms, BLE: -4..+7 ms) breaks metronomic cadence.
+  const int32_t delta = ble ? (int32_t(entropy % 12u) - 4) : (int32_t(entropy % 7u) - 2);
+  const int32_t minFloor = ble ? 22 : 6;
+  const int32_t out = int32_t(base) + delta;
+  return uint32_t(out < minFloor ? minFloor : out);
+}
 struct SimDevice {
   Config flight;
   char model[21]{};
+  char beaconSsid[20]{};
   double takeoffLat = 0, takeoffLon = 0;
   float takeoffAltitude = 0;
+  float pressureAltitude = INV_ALT;
+  TelemetryAccuracy accuracy{};
   float speed = 0, verticalSpeed = 0, heading = 0;
   float opTakeoffDistM = 0;
   uint32_t onlineMs = 0;
@@ -183,12 +194,125 @@ inline void simProject(double lat,double lon,double x,double y,double vx,double 
 }
 struct SimProfile {
   double cruiseMin, cruiseMax, orbitMin, orbitMax, climbMin, climbMax, descMin, descMax, altMin, altMax;
+  double rampSec, orbitRadiusScale, hoverDriftMin, hoverDriftMax, hoverVertAmp;
+  bool rtkCapable;
 };
 inline SimProfile simModelProfile(const char *model) {
-  if (!strncmp(model, "avata", 5)) return {8.0, 13.5, 4.5, 7.5, 2.8, 4.2, 2.4, 3.6, 25.0, 82.0};
-  if (!strncmp(model, "mini", 4) || !strncmp(model, "neo", 3) || !strncmp(model, "lito", 4))
-    return {4.8, 8.8, 2.6, 5.2, 2.0, 3.2, 1.8, 2.8, 30.0, 95.0};
-  return {5.8, 11.5, 3.0, 6.2, 2.4, 3.8, 2.0, 3.2, 38.0, 118.0};
+  // 7 distinct airframe dynamics classes (palm ultralight, sub-250g mini, FPV cinewhoop,
+  // mid-size aerial, flagship cinema, heavy cinema Inspire 3, and enterprise RTK Matrice/M3E).
+  if (!strncmp(model, "neo", 3) || !strncmp(model, "flip", 4))
+    return {3.5, 6.8, 2.2, 4.2, 1.5, 2.6, 1.4, 2.2, 16.0, 58.0, 2.1, 0.58, 0.65, 1.30, 0.32, false};
+  if (!strncmp(model, "avata", 5))
+    return {8.5, 15.5, 5.0, 8.8, 3.5, 5.8, 2.8, 4.4, 18.0, 78.0, 1.4, 0.78, 0.45, 0.95, 0.28, false};
+  if (!strncmp(model, "mini", 4))
+    return {4.8, 9.2, 2.6, 5.2, 2.2, 3.5, 1.8, 2.8, 26.0, 95.0, 2.4, 0.85, 0.35, 0.80, 0.24, false};
+  if (!strncmp(model, "inspire", 7))
+    return {9.0, 16.5, 4.2, 8.0, 4.0, 6.4, 2.8, 4.5, 45.0, 120.0, 3.4, 1.32, 0.08, 0.22, 0.10, true};
+  if (!strncmp(model, "matrice", 7) || !strcmp(model, "mavic3e"))
+    return {6.5, 12.5, 3.0, 5.8, 3.4, 5.6, 2.5, 4.0, 45.0, 120.0, 3.0, 1.10, 0.08, 0.20, 0.10, true};
+  if (!strncmp(model, "mavic3", 6) || !strncmp(model, "mavic4", 6))
+    return {6.8, 13.2, 3.4, 6.8, 3.2, 5.4, 2.4, 3.8, 40.0, 120.0, 2.8, 1.15, 0.18, 0.45, 0.16, false};
+  return {6.2, 12.0, 3.2, 6.4, 2.8, 4.6, 2.2, 3.5, 34.0, 114.0, 2.6, 1.00, 0.25, 0.65, 0.22, false};
+}
+// C1-smooth raised-cosine Tukey envelope for hover GPS drift & IMU micro-corrections:
+// equals 0 with derivative 0 at dt=0 and dt=T, so entry/exit velocity stays strictly continuous.
+inline void simHoverDrift(double dt, double T, double ampH, double ampZ, uint32_t salt,
+                          double &de, double &dn, double &dh, double &ve, double &vn, double &vz) {
+  if (T <= 0.4 || dt <= 0.0 || dt >= T || (ampH <= 0.0 && ampZ <= 0.0)) {
+    de = dn = dh = ve = vn = vz = 0.0;
+    return;
+  }
+  const double tr = fmin(1.6, T * 0.45);
+  double w = 1.0, dw = 0.0;
+  if (dt < tr) {
+    const double u = SimPi * dt / tr;
+    w = 0.5 * (1.0 - cos(u));
+    dw = 0.5 * (SimPi / tr) * sin(u);
+  } else if (dt > T - tr) {
+    const double tau = T - dt, u = SimPi * tau / tr;
+    w = 0.5 * (1.0 - cos(u));
+    dw = -0.5 * (SimPi / tr) * sin(u);
+  }
+  SimRng hr(salt, 0x484F5652u);
+  const double s1 = (hr.next() & 1u) ? 1.0 : -1.0;
+  const double s2 = (hr.next() & 1u) ? 1.0 : -1.0;
+  const double s3 = (hr.next() & 1u) ? 1.0 : -1.0;
+  const double w1 = 0.31, w2 = 0.67, w3 = 0.47, wh = 0.41;
+  const double fe = ampH * (0.68 * s1 * sin(w1 * dt) + 0.16 * s2 * (1.0 - cos(w2 * dt)));
+  const double dfe = ampH * (0.68 * s1 * w1 * cos(w1 * dt) + 0.16 * s2 * w2 * sin(w2 * dt));
+  const double fn = ampH * (0.34 * s2 * (1.0 - cos(w1 * dt)) + 0.32 * s3 * sin(w3 * dt));
+  const double dfn = ampH * (0.34 * s2 * w1 * sin(w1 * dt) + 0.32 * s3 * w3 * cos(w3 * dt));
+  const double fz = ampZ * s3 * sin(wh * dt);
+  const double dfz = ampZ * s3 * wh * cos(wh * dt);
+  de = w * fe; ve = dw * fe + w * dfe;
+  dn = w * fn; vn = dw * fn + w * dfn;
+  dh = w * fz; vz = dw * fz + w * dfz;
+}
+// Dynamic GPS/Baro accuracy random walk reflecting altitude, multipath near buildings,
+// airframe GNSS/RTK class, and slow satellite geometry drift (never frozen at static constants).
+inline TelemetryAccuracy simDynamicAccuracy(uint32_t seed, uint16_t index, double tSec,
+                                            double heightM, double distToBldgM, bool rtkCapable) {
+  SimRng ar(seed ^ 0xACCE5501u, uint32_t(index) * 31u + 7u);
+  const double p1 = ar.range(0.0, 2.0 * SimPi), p2 = ar.range(0.0, 2.0 * SimPi), p3 = ar.range(0.0, 2.0 * SimPi);
+  const double baseBias = ar.range(-0.14, 0.14);
+  double q = 0.50 + baseBias;
+  if (heightM < 12.0) q -= 0.24 * (1.0 - heightM / 12.0); // low-altitude ground/urban multipath
+  else if (heightM >= 25.0) q += 0.14;                    // clear sky view
+  if (distToBldgM < 45.0) q -= 0.16 * (1.0 - distToBldgM / 45.0); // building reflection near POI
+  if (rtkCapable) q += 0.30;
+  // Smooth multi-scale random walk over 12–40 s correlation windows
+  q += 0.20 * sin(tSec * 0.21 + p1) + 0.13 * cos(tSec * 0.085 + p2) + 0.07 * sin(tSec * 0.43 + p3);
+  q = simClamp(q, 0.0, 1.0);
+  TelemetryAccuracy a{};
+  if (q < 0.28) a.horiz = ODID_HOR_ACC_30_METER;
+  else if (q < 0.62) a.horiz = ODID_HOR_ACC_10_METER;
+  else if (q < 0.86 || !rtkCapable) a.horiz = ODID_HOR_ACC_3_METER;
+  else a.horiz = ODID_HOR_ACC_1_METER;
+
+  if (q < 0.30) a.vert = ODID_VER_ACC_10_METER;
+  else if (q < 0.82 || !rtkCapable) a.vert = ODID_VER_ACC_3_METER;
+  else a.vert = ODID_VER_ACC_1_METER;
+
+  a.baro = (q >= 0.48) ? ODID_VER_ACC_3_METER : ODID_VER_ACC_10_METER;
+  if (q < 0.25) a.speed = ODID_SPEED_ACC_3_METERS_PER_SECOND;
+  else if (q < 0.76) a.speed = ODID_SPEED_ACC_1_METERS_PER_SECOND;
+  else a.speed = ODID_SPEED_ACC_0_3_METERS_PER_SECOND;
+
+  if (q < 0.25) a.time = ODID_TIME_ACC_0_3_SECOND;
+  else if (q < 0.58) a.time = ODID_TIME_ACC_0_2_SECOND;
+  else a.time = ODID_TIME_ACC_0_1_SECOND;
+  return a;
+}
+// Manufacturer-consistent unicast Wi-Fi MAC OUI (real IEEE DJI OUIs for DJI models,
+// distinct non-sequential LAA MAC for non-DJI models) + non-sequential BLE static random MAC.
+inline void simFillMacs(uint32_t seed, uint16_t index, const char *model, uint8_t wifiMac[6], uint8_t bleMac[6]) {
+  static constexpr uint8_t kDjiOuis[][3] = {
+    {0x60, 0x60, 0x1F}, {0x34, 0xD2, 0x62}, {0x48, 0x1C, 0xB9},
+    {0x04, 0xA8, 0x5A}, {0xE4, 0x7A, 0x2C}, {0x58, 0xB8, 0x58}, {0xD0, 0xB3, 0x3F}
+  };
+  SimRng mr(seed ^ 0x4D414331u, uint32_t(index) + 19u);
+  const bool isDji = strncmp(model, "antigravity", 11) != 0;
+  // Bijective 24-bit lower suffix guarantees 0 collisions across 200 drones without sequential tails.
+  const uint32_t wLow = ((uint32_t(index) * 0x9E3779B1u) ^ (seed * 0x85EBCA6Bu + 0x13579Bu)) & 0xFFFFFFu;
+  if (isDji) {
+    const uint8_t *oui = kDjiOuis[mr.next() % (sizeof(kDjiOuis) / sizeof(kDjiOuis[0]))];
+    wifiMac[0] = oui[0]; wifiMac[1] = oui[1]; wifiMac[2] = oui[2];
+  } else {
+    wifiMac[0] = uint8_t((mr.next() & 0xFCu) | 0x02u); // non-DJI locally administered unicast
+    wifiMac[1] = uint8_t(mr.next() & 0xFFu);
+    wifiMac[2] = uint8_t(mr.next() & 0xFFu);
+  }
+  wifiMac[3] = uint8_t((wLow >> 16) & 0xFFu);
+  wifiMac[4] = uint8_t((wLow >> 8) & 0xFFu);
+  wifiMac[5] = uint8_t(wLow & 0xFFu);
+
+  const uint32_t bLow = ((uint32_t(index) * 0x85EBCA6Bu) ^ (seed * 0xC2B2AE35u + 0x2468ACu)) & 0xFFFFFFu;
+  bleMac[0] = uint8_t((mr.next() & 0x3Fu) | 0xC0u); // BLE static random address (top 2 bits = 11)
+  bleMac[1] = uint8_t(mr.next() & 0xFFu);
+  bleMac[2] = uint8_t(mr.next() & 0xFFu);
+  bleMac[3] = uint8_t((bLow >> 16) & 0xFFu);
+  bleMac[4] = uint8_t((bLow >> 8) & 0xFFu);
+  bleMac[5] = uint8_t(bLow & 0xFFu);
 }
 inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elapsed, SimDevice &d) {
   if (!valid(cfg) || index >= cfg.count) return false;
@@ -219,6 +343,7 @@ inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elaps
   const double areaR = double(cfg.radiusM);
   const double pilotMaxR = fmax(12.0, fmin(areaR * 0.88, areaR - 22.0));
   SimRng globalRng(seed, 0xA11CEu);
+  const double regionalQnhM = globalRng.range(-16.0, 18.0); // shared local pressure/geoid offset
   constexpr int ClusterCount = 7;
   double clusterE[ClusterCount]{}, clusterN[ClusterCount]{}, clusterSpread[ClusterCount]{};
   for (int k = 0; k < ClusterCount; ++k) {
@@ -248,12 +373,19 @@ inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elaps
     if (rOp > pilotMaxR) { opE *= pilotMaxR / rOp; opN *= pilotMaxR / rOp; }
   }
 
-  // Takeoff point sits near operator/controller GPS within 1.2..4.8 m, random angle, never overlapping.
+  // Takeoff point sits near operator/controller GPS within 1.2..4.8 m at arming, never overlapping.
   const double opDist = rng.range(1.2, 4.8);
   const double opAngle = rng.range(0.0, 2.0 * SimPi);
   const double toE = opE + opDist * sin(opAngle);
   const double toN = opN + opDist * cos(opAngle);
-  d.opTakeoffDistM = float(opDist);
+
+  // Pilot live walking/repositioning path during flight (~75% stroll 5..30 m to frame shot,
+  // then drift back near landing spot; ~25% stay seated within +-1.8 m).
+  const bool pilotWalks = rng.unit() < 0.75;
+  const double walkRange = pilotWalks ? fmin(rng.range(5.0, 28.0), fmax(2.0, areaR * 0.15)) : rng.range(0.4, 1.8);
+  const double walkDir = rng.range(0.0, 2.0 * SimPi);
+  const double walkW = rng.range(0.045, 0.11);
+  const double walkPhase = rng.range(0.0, 2.0 * SimPi);
 
   // Landing spot sits within +-20 m of takeoff point (2.0..18.5 m random offset, natural manual/RTH landing).
   const double landDist = rng.range(2.0, 18.5);
@@ -267,22 +399,23 @@ inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elaps
     landN = toN - landDist * cos(landAngle);
   }
 
-  double unusedE, unusedN;
-  simProject(cfg.centerLat, cfg.centerLon, opE, opN, 0, 0, d.flight.opLat, d.flight.opLon, unusedE, unusedN);
-  simProject(cfg.centerLat, cfg.centerLon, toE, toN, 0, 0, d.takeoffLat, d.takeoffLon, unusedE, unusedN);
+  const SimProfile prof = simModelProfile(d.model);
   d.takeoffAltitude = 10.0f + float(int(rng.range(0.0, 36.0))) * 0.5f;
+  const double baroBiasM = rng.range(-1.8, 1.8);
+  const double baroPhase = rng.range(0.0, 2.0 * SimPi);
+  const double hoverAmpH = rng.range(prof.hoverDriftMin, prof.hoverDriftMax);
+  const double hoverAmpZ = prof.hoverVertAmp * rng.range(0.7, 1.15);
   d.flight.opAltitude = d.takeoffAltitude + 1.5f;
 
   // Human aerial-photography flight around a target building/landmark:
   // 1) Arm & constant-acceleration liftoff (tLift: 1.5..2.3 s, 0 -> ~3-4 m)
   // 2) Diagonal climb-out to the orbit entry point around a target building (simultaneous climb + fly out)
-  // 3) Framing hover (2.5..5.5 s) pointing at the building
+  // 3) Framing hover with realistic C1 GPS/IMU micro-drift pointing at the building
   // 4) Smooth cinematic POI orbit around the building (110..260 deg arc, optional gentle altitude sweep)
-  // 5) Mid-shoot hover pause (4..12 s)
+  // 5) Mid-shoot hover pause with subtle drift
   // 6) Optional extra cinematic pass (pull-back / fly-by + hover, or second orbit arc on longer runs)
   // 7) Return smoothly to landing spot (within +-20 m of takeoff) -> brief hover -> vertical landing ->
   //    3..5 s ground disarm (ODID_STATUS_GROUND) -> Power Off (SimPhase::Off, stops broadcasting!).
-  const SimProfile prof = simModelProfile(d.model);
   const double dur = double(cfg.duration);
   const double climbRate = rng.range(prof.climbMin, prof.climbMax);
   const double descRate = rng.range(prof.descMin, prof.descMax);
@@ -311,7 +444,7 @@ inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elaps
   const double airBudget = fmax(12.0, targetEndFlight - tLift - tLandHold - landEst - tDisarmGround);
 
   // Pick a realistic target building position within +-10 km of controller, inside areaR, and reachable in airBudget.
-  const double maxShootRange = fmin(SimMaxPilotRange * 0.92, fmin(areaR * 0.50, airBudget * cruiseSpeed * 0.17));
+  const double maxShootRange = fmin(SimMaxPilotRange * 0.90, fmin(areaR * 0.50, airBudget * cruiseSpeed * 0.17));
   const double minDesired = fmin(95.0, fmax(24.0, areaR * 0.25));
   const double bldgDistMin = fmin(fmax(minDesired, fmin(areaR * 0.32, tClimbCont * 3.8 + 20.0)), fmax(22.0, maxShootRange * 0.72));
   const double bldgDistMax = fmax(bldgDistMin + fmin(18.0, areaR * 0.10), fmin(1600.0, maxShootRange));
@@ -324,9 +457,9 @@ inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elaps
   double bldgE = toE + bldgDist * sin(bldgAz);
   double bldgN = toN + bldgDist * cos(bldgAz);
 
-  // Orbit geometry around the target building: radius scales cleanly for small custom radii (100 m..50 km).
-  const double maxOrbitR = fmin(72.0, fmin(areaR * 0.14, bldgDist * 0.38));
-  const double minOrbitR = fmin(24.0, fmax(8.0, maxOrbitR * 0.55));
+  // Orbit geometry around the target building: scales per airframe class and custom radius (100 m..50 km).
+  const double maxOrbitR = fmin(85.0 * prof.orbitRadiusScale, fmin(areaR * 0.14, bldgDist * 0.38));
+  const double minOrbitR = fmin(24.0 * prof.orbitRadiusScale, fmax(8.0, maxOrbitR * 0.55));
   const double orbitR = rng.range(minOrbitR, fmax(minOrbitR + 2.5, maxOrbitR));
   const double safeArea = fmax(10.0, areaR - orbitR - 4.0);
   const double rBldgArea = hypot(bldgE, bldgN);
@@ -335,7 +468,7 @@ inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elaps
     bldgN *= safeArea / rBldgArea;
   }
   const double rBldgOp = hypot(bldgE - opE, bldgN - opN);
-  const double safeOp = SimMaxPilotRange - orbitR - 80.0;
+  const double safeOp = SimMaxPilotRange - orbitR - 120.0;
   if (rBldgOp > safeOp && rBldgOp > 1e-3) {
     bldgE = opE + (bldgE - opE) * (safeOp / rBldgOp);
     bldgN = opN + (bldgN - opN) * (safeOp / rBldgOp);
@@ -352,16 +485,16 @@ inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elaps
   const double orbitEndAngle = entryAngle + orbitArc;
   const double orbitEndE = bldgE + orbitR * cos(orbitEndAngle);
   const double orbitEndN = bldgN + orbitR * sin(orbitEndAngle);
-  const double orbitEndH = simClamp(cruiseH + rng.range(-10.0, 14.0), 22.0, altCap);
+  const double orbitEndH = simClamp(cruiseH + rng.range(-10.0, 14.0), 15.0, altCap);
 
   const double outDist = hypot(entryE - toE, entryN - toN);
-  const double tOut = simClamp(outDist / cruiseSpeed + 2.6, fmax(5.5, tClimbCont + 0.8), 60.0);
+  const double tOut = simClamp(outDist / cruiseSpeed + prof.rampSec, fmax(5.5, tClimbCont + 0.8), 60.0);
   const double tFrameHover = rng.range(dur <= 40.0 ? 1.5 : 2.5, dur <= 40.0 ? 2.5 : 5.0);
   const double orbitLen = fabs(orbitArc) * orbitR;
-  const double tOrbit = simClamp(orbitLen / orbitSpeed + 2.6, 6.0, 58.0);
+  const double tOrbit = simClamp(orbitLen / orbitSpeed + prof.rampSec, 6.0, 58.0);
   const double tMidHover = rng.range(dur <= 40.0 ? 1.5 : 3.5, dur <= 40.0 ? 3.0 : 9.0);
 
-  // Build up to 6 additional cinematic shots (linear pull-back/fly-by passes or counter-orbits) for long runs (60-600 s).
+  // Build up to 12 additional cinematic shots (linear pull-back/fly-by passes or counter-orbits) for long runs (60-600 s).
   const double initDir = outDist > 1e-3 ? simNormDeg(atan2(entryE - toE, entryN - toN) * 180.0 / SimPi) : simNormDeg(bldgAz * 180.0 / SimPi);
 
   double curE = toE, curN = toN, curH = 0.0;
@@ -386,7 +519,7 @@ inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elaps
       // Simultaneous climb-out + fly outward toward building orbit entry!
       const double dt = tFlight - tLift;
       double p, dpdt;
-      simTrapezoid(dt, tOut, 2.6, p, dpdt);
+      simTrapezoid(dt, tOut, prof.rampSec, p, dpdt);
       const double de = entryE - toE, dn = entryN - toN;
       curE = toE + de * p;
       curN = toN + dn * p;
@@ -397,16 +530,20 @@ inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elaps
       phase = (dt < tClimbCont) ? SimPhase::Takeoff : SimPhase::Cruise;
       curHeading = hypot(curVe, curVn) > 0.05 ? simNormDeg(atan2(curVe, curVn) * 180.0 / SimPi) : initDir;
     } else if (tFlight <= tLift + tOut + tFrameHover) {
-      // Framing hover pointing smoothly toward the building center.
+      // Framing hover with realistic C1 GPS/IMU micro-drift pointing toward building.
       phase = SimPhase::Hover;
-      curE = entryE; curN = entryN; curH = cruiseH;
+      const double dt = tFlight - (tLift + tOut);
+      double de, dn, dh, ve, vn, vz;
+      simHoverDrift(dt, tFrameHover, hoverAmpH, hoverAmpZ, seed ^ (uint32_t(index) * 17u + 1u), de, dn, dh, ve, vn, vz);
+      curE = entryE + de; curN = entryN + dn; curH = fmax(2.0, cruiseH + dh);
+      curVe = ve; curVn = vn; curVz = vz;
       curHeading = simNormDeg(atan2(bldgE - entryE, bldgN - entryN) * 180.0 / SimPi);
     } else if (tFlight <= tLift + tOut + tFrameHover + tOrbit) {
       // Cinematic POI orbit around the building!
       phase = SimPhase::Cruise;
       const double dt = tFlight - (tLift + tOut + tFrameHover);
       double p, dpdt;
-      simTrapezoid(dt, tOrbit, 2.6, p, dpdt);
+      simTrapezoid(dt, tOrbit, prof.rampSec, p, dpdt);
       const double ang = entryAngle + orbitArc * p;
       const double dang = orbitArc * dpdt;
       curE = bldgE + orbitR * cos(ang);
@@ -418,12 +555,15 @@ inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elaps
       curHeading = hypot(curVe, curVn) > 0.05 ? simNormDeg(atan2(curVe, curVn) * 180.0 / SimPi)
                                               : simNormDeg(atan2(bldgE - curE, bldgN - curN) * 180.0 / SimPi);
     } else if (tFlight <= tLift + tOut + tFrameHover + tOrbit + tMidHover) {
-      // Hover pause looking at the building after completing orbit.
+      // Hover pause looking at the building after completing orbit, with realistic micro-drift.
       phase = SimPhase::Hover;
-      curE = orbitEndE; curN = orbitEndN; curH = orbitEndH;
       const double dt = tFlight - (tLift + tOut + tFrameHover + tOrbit);
+      double de, dn, dh, ve, vn, vz;
+      simHoverDrift(dt, tMidHover, hoverAmpH, hoverAmpZ, seed ^ (uint32_t(index) * 17u + 2u), de, dn, dh, ve, vn, vz);
+      curE = orbitEndE + de; curN = orbitEndN + dn; curH = fmax(2.0, orbitEndH + dh);
+      curVe = ve; curVn = vn; curVz = vz;
       const double bldgDir = simNormDeg(atan2(bldgE - orbitEndE, bldgN - orbitEndN) * 180.0 / SimPi);
-      curHeading = simNormDeg(bldgDir + sin(dt * 0.4) * 8.0);
+      curHeading = simNormDeg(bldgDir + sin(dt * 0.4) * 6.0);
     } else {
       // Extended filming passes (linear reveal/pull-back + hover around building) until return trigger,
       // then smooth Return -> Landing within +-20 m of takeoff -> Ground disarm -> Power Off!
@@ -436,8 +576,8 @@ inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elaps
       for (int s = 0; s < MaxExtraShots && !resolved; ++s) {
         // Estimate remaining time needed to return, land, and disarm cleanly before targetEndFlight.
         const double retD = hypot(landE - prevE, landN - prevN);
-        const double tRetNeed = simClamp(retD / cruiseSpeed + 2.6, 5.5, 55.0);
-        const double rthH = fmax(prevH, 30.0);
+        const double tRetNeed = simClamp(retD / cruiseSpeed + prof.rampSec, 5.5, 55.0);
+        const double rthH = fmax(prevH, 24.0);
         const double tLandNeed = simClamp(rthH / descRate, 6.0, 28.0);
         const double finishNeed = tRetNeed + tLandHold + tLandNeed + tDisarmGround;
 
@@ -453,14 +593,14 @@ inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elaps
         const double rnArea = hypot(nextE, nextN);
         if (rnArea > clampArea && rnArea > 1e-3) { nextE *= clampArea / rnArea; nextN *= clampArea / rnArea; }
         const double rnOp = hypot(nextE - opE, nextN - opN);
-        if (rnOp > SimMaxPilotRange - 50.0 && rnOp > 1e-3) {
-          nextE = opE + (nextE - opE) * ((SimMaxPilotRange - 50.0) / rnOp);
-          nextN = opN + (nextN - opN) * ((SimMaxPilotRange - 50.0) / rnOp);
+        if (rnOp > SimMaxPilotRange - 80.0 && rnOp > 1e-3) {
+          nextE = opE + (nextE - opE) * ((SimMaxPilotRange - 80.0) / rnOp);
+          nextN = opN + (nextN - opN) * ((SimMaxPilotRange - 80.0) / rnOp);
         }
-        const double nextH = simClamp(prevH + rng.range(-14.0, 18.0), 22.0, altCap);
+        const double nextH = simClamp(prevH + rng.range(-14.0, 18.0), 15.0, altCap);
         const double passDist = hypot(nextE - prevE, nextN - prevN);
-        const double passSpeed = simClamp(rng.range(orbitSpeed, cruiseSpeed), 3.0, 12.0);
-        const double tPass = simClamp(passDist / passSpeed + 2.4, 6.0, 42.0);
+        const double passSpeed = simClamp(rng.range(orbitSpeed, cruiseSpeed), 2.5, prof.cruiseMax);
+        const double tPass = simClamp(passDist / passSpeed + prof.rampSec, 6.0, 42.0);
         const double tPause = rng.range(4.0, 12.0);
         const double passDir = passDist > 1e-3 ? simNormDeg(atan2(nextE - prevE, nextN - prevN) * 180.0 / SimPi) : lastHeading;
 
@@ -469,7 +609,7 @@ inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elaps
         if (tFlight <= cursor + tPass) {
           phase = SimPhase::Cruise;
           double p, dpdt;
-          simTrapezoid(tFlight - cursor, tPass, 2.6, p, dpdt);
+          simTrapezoid(tFlight - cursor, tPass, prof.rampSec, p, dpdt);
           curE = prevE + (nextE - prevE) * p;
           curN = prevN + (nextN - prevN) * p;
           curVe = (nextE - prevE) * dpdt;
@@ -485,7 +625,11 @@ inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elaps
 
         if (tFlight <= cursor + tPause) {
           phase = SimPhase::Hover;
-          curE = prevE; curN = prevN; curH = prevH;
+          const double dt = tFlight - cursor;
+          double de, dn, dh, ve, vn, vz;
+          simHoverDrift(dt, tPause, hoverAmpH, hoverAmpZ, seed ^ (uint32_t(index) * 17u + uint32_t(s + 3)), de, dn, dh, ve, vn, vz);
+          curE = prevE + de; curN = prevN + dn; curH = fmax(2.0, prevH + dh);
+          curVe = ve; curVn = vn; curVz = vz;
           curHeading = simNormDeg(atan2(bldgE - prevE, bldgN - prevN) * 180.0 / SimPi);
           resolved = true;
           break;
@@ -497,16 +641,16 @@ inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elaps
         // Return to landing point within +-20 m of takeoff -> hover -> vertical landing -> disarm -> POWER OFF!
         const double rde = landE - prevE, rdn = landN - prevN;
         const double rDist = hypot(rde, rdn);
-        const double rthH = fmax(prevH, 28.0);
-        const double rthSpeed = simClamp(cruiseSpeed * 0.95, 4.5, 12.5);
-        const double tReturn = simClamp(rDist / rthSpeed + 2.4, 5.0, 55.0);
+        const double rthH = fmax(prevH, 24.0);
+        const double rthSpeed = simClamp(cruiseSpeed * 0.95, 3.5, prof.cruiseMax);
+        const double tReturn = simClamp(rDist / rthSpeed + prof.rampSec, 5.0, 55.0);
         const double tLand = simClamp(rthH / descRate, 5.5, 28.0);
         const double rthDir = rDist > 1e-3 ? simNormDeg(atan2(rde, rdn) * 180.0 / SimPi) : lastHeading;
 
         if (tFlight <= cursor + tReturn) {
           phase = SimPhase::Return;
           double p, dpdt;
-          simTrapezoid(tFlight - cursor, tReturn, 2.4, p, dpdt);
+          simTrapezoid(tFlight - cursor, tReturn, prof.rampSec, p, dpdt);
           curE = prevE + rde * p;
           curN = prevN + rdn * p;
           curVe = rde * dpdt;
@@ -516,7 +660,11 @@ inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elaps
           curHeading = hypot(curVe, curVn) > 0.05 ? simNormDeg(atan2(curVe, curVn) * 180.0 / SimPi) : rthDir;
         } else if (tFlight <= cursor + tReturn + tLandHold) {
           phase = SimPhase::Hover;
-          curE = landE; curN = landN; curH = rthH;
+          const double dt = tFlight - (cursor + tReturn);
+          double de, dn, dh, ve, vn, vz;
+          simHoverDrift(dt, tLandHold, hoverAmpH * 0.65, hoverAmpZ * 0.65, seed ^ (uint32_t(index) * 17u + 99u), de, dn, dh, ve, vn, vz);
+          curE = landE + de; curN = landN + dn; curH = fmax(2.0, rthH + dh);
+          curVe = ve; curVn = vn; curVz = vz;
           curHeading = rthDir;
         } else if (tFlight < cursor + tReturn + tLandHold + tLand) {
           phase = SimPhase::Landing;
@@ -540,24 +688,56 @@ inline bool simulatedDevice(const SimConfig &cfg, uint16_t index, uint32_t elaps
     }
   }
 
+  // Live operator position: starts 1.2..4.8 m from takeoff at t=0, then slowly strolls
+  // while tracking the aircraft and drifts back near landing pad when flight completes.
+  double curOpE = opE, curOpN = opN;
+  if (elapsed > d.onlineMs) {
+    const double tFlight = double(elapsed - d.onlineMs) / 1000.0;
+    const double fade = (phase == SimPhase::Landed || phase == SimPhase::Off) ? 0.25 : 1.0;
+    const double env = fmin(1.0, tFlight / 8.0) * fade;
+    const double walkS = walkRange * env * (0.65 * sin(walkW * tFlight + walkPhase) + 0.35 * sin(walkW * 0.47 * tFlight + walkPhase * 1.7));
+    const double walkCross = walkRange * 0.35 * env * sin(walkW * 0.73 * tFlight + walkPhase + 1.1);
+    curOpE = opE + walkS * sin(walkDir) + walkCross * cos(walkDir);
+    curOpN = opN + walkS * cos(walkDir) - walkCross * sin(walkDir);
+    const double rCurOp = hypot(curOpE, curOpN);
+    if (rCurOp > pilotMaxR && rCurOp > 1e-3) { curOpE *= pilotMaxR / rCurOp; curOpN *= pilotMaxR / rCurOp; }
+  }
+  double unusedE, unusedN;
+  simProject(cfg.centerLat, cfg.centerLon, curOpE, curOpN, 0, 0, d.flight.opLat, d.flight.opLon, unusedE, unusedN);
+  simProject(cfg.centerLat, cfg.centerLon, toE, toN, 0, 0, d.takeoffLat, d.takeoffLon, unusedE, unusedN);
+  d.opTakeoffDistM = float(hypot(curOpE - toE, curOpN - toN));
+
   double ve = 0.0, vn = 0.0;
   simProject(cfg.centerLat, cfg.centerLon, curE, curN, curVe, curVn, d.flight.lat, d.flight.lon, ve, vn);
   const bool onGround = (phase == SimPhase::Ground || phase == SimPhase::Landed || phase == SimPhase::Off);
+  const double tSec = double(elapsed) / 1000.0;
   d.phase = phase;
   d.broadcasting = (elapsed >= d.onlineMs) && (phase != SimPhase::Off);
   d.flight.height = onGround ? 0.0f : float(fmax(0.0, curH));
   d.flight.altitude = d.takeoffAltitude + d.flight.height;
+  // Physically consistent barometric altitude: local QNH + per-unit bias + slow thermal drift + height.
+  const double baroThermalM = 0.35 * sin(tSec / 47.0 + baroPhase);
+  d.pressureAltitude = float(double(d.flight.altitude) + regionalQnhM + baroBiasM + baroThermalM);
+  const double distToBldg = hypot(curE - bldgE, curN - bldgN);
+  d.accuracy = simDynamicAccuracy(seed, index, tSec, double(d.flight.height), distToBldg, prof.rtkCapable);
+
   d.speed = onGround ? 0.0f : float(hypot(ve, vn));
   d.verticalSpeed = onGround ? 0.0f : float(curVz);
-  d.heading = float((!onGround && hypot(ve, vn) > 0.05) ? simNormDeg(atan2(ve, vn) * 180.0 / SimPi) : simNormDeg(curHeading));
+  // Real flight controllers align COG heading with ground velocity once moving (> 0.45 m/s),
+  // and hold smooth nose/framing orientation during gentle hover drift.
+  d.heading = float((!onGround && hypot(ve, vn) > 0.45) ? simNormDeg(atan2(ve, vn) * 180.0 / SimPi) : simNormDeg(curHeading));
   d.flight.speed = d.speed;
   d.flight.verticalSpeed = d.verticalSpeed;
   d.flight.heading = d.heading;
 
-  const uint8_t mac[6] = {0x02, uint8_t(seed >> 16), uint8_t(seed >> 8), uint8_t(seed ^ (index >> 8)), 0x53, uint8_t(index)};
-  memcpy(d.wifiMac, mac, 6);
-  memcpy(d.bleMac, mac, 6);
-  d.bleMac[0] = 0xC2;
+  simFillMacs(seed, index, d.model, d.wifiMac, d.bleMac);
+  // Realistic Beacon SSID distribution: ~65% hidden empty SSID (typical DJI RID), ~35% RID-<SN tail>.
+  if ((idRng.next() % 100u) < 35u) {
+    const size_t snL = strlen(d.flight.uasId);
+    snprintf(d.beaconSsid, sizeof(d.beaconSsid), "RID-%s", snL > 6 ? d.flight.uasId + snL - 6 : d.flight.uasId);
+  } else {
+    d.beaconSsid[0] = 0;
+  }
   return valid(d.flight);
 }
 // Compatibility for packet fixtures; production uses the complete configuration.
@@ -572,10 +752,10 @@ struct SimMessages {
   TxStandard std = TxStandard::Astm;
   bool build(const SimDevice &d, bool takeoff, const TelemetryTime &time = {}, TxStandard standard = TxStandard::Astm) {
     std = standard;
-    Messages base;if (!base.build(d.flight,time,TxStandard::Astm)) return false;
+    Messages base;if (!base.build(d.flight,time,TxStandard::Astm,&d.accuracy,d.pressureAltitude)) return false;
     memcpy(data,base.data,sizeof(base.data));
     ODID_System_data system;odid_initSystemData(&system);
-    system.OperatorLocationType=takeoff?ODID_OPERATOR_LOCATION_TYPE_TAKEOFF:ODID_OPERATOR_LOCATION_TYPE_FIXED;
+    system.OperatorLocationType=takeoff?ODID_OPERATOR_LOCATION_TYPE_TAKEOFF:ODID_OPERATOR_LOCATION_TYPE_LIVE_GNSS;
     system.OperatorLatitude=takeoff?d.takeoffLat:d.flight.opLat;
     system.OperatorLongitude=takeoff?d.takeoffLon:d.flight.opLon;
     system.OperatorAltitudeGeo=takeoff?d.takeoffAltitude:d.flight.opAltitude;
@@ -588,7 +768,8 @@ struct SimMessages {
       for (size_t i = 0; i < Count; ++i) data[i][0] = uint8_t((data[i][0] & 0xF0u) | 0x01u);
     }
     gbLen = buildGb46750Payload(d.flight, system.OperatorLatitude, system.OperatorLongitude,
-                                system.OperatorAltitudeGeo, takeoff, d.model, time, gbData, sizeof(gbData));
+                                system.OperatorAltitudeGeo, takeoff, d.model, time, gbData, sizeof(gbData),
+                                &d.accuracy, d.pressureAltitude);
     if ((std == TxStandard::Gb46750 || std == TxStandard::Dual) && !gbLen) return false;
     return true;
   }
@@ -629,8 +810,10 @@ struct SimMessages {
 };
 // Complete beacon without FCS. No authentication, data, or disconnection frames.
 inline size_t simulatedBeaconRawIe(uint8_t *out,size_t capacity,const uint8_t mac[6],
-                                   const uint8_t *ie,size_t ieLen,uint32_t elapsed,uint8_t channel=6) {
-  const size_t size = 36+2+13+3+3+6+ieLen;
+                                   const uint8_t *ie,size_t ieLen,uint32_t elapsed,uint8_t channel=6,
+                                   const char *ssid = "") {
+  const size_t ssidLen = ssid ? strnlen(ssid, 32) : 0;
+  const size_t size = 36+2+ssidLen+3+3+6+ieLen;
   if(!out || !ie || !ieLen || capacity<size || channel<1 || channel>13)return 0;
   memset(out,0,size);out[0]=0x80;memset(out+4,0xFF,6);
   memcpy(out+10,mac,6);memcpy(out+16,mac,6);
@@ -638,7 +821,7 @@ inline size_t simulatedBeaconRawIe(uint8_t *out,size_t capacity,const uint8_t ma
   for(int i=0;i<8;++i)out[24+i]=uint8_t(timestamp>>(8*i));
   out[32]=0xE8;out[33]=0x03; // nominal beacon interval, 1000 TU
   out[34]=0x01; // ESS capability, no privacy bit; synthetic beacon only
-  size_t p=36;out[p++]=0;out[p++]=13;memcpy(out+p,"RID-SIMULATED",13);p+=13;
+  size_t p=36;out[p++]=0;out[p++]=uint8_t(ssidLen);if(ssidLen){memcpy(out+p,ssid,ssidLen);p+=ssidLen;}
   out[p++]=1;out[p++]=1;out[p++]=0x82; // 1 Mbps basic rate
   out[p++]=3;out[p++]=1;out[p++]=channel;
   const uint8_t tim[]={5,4,0,1,0,0};memcpy(out+p,tim,sizeof(tim));p+=sizeof(tim);
@@ -647,17 +830,24 @@ inline size_t simulatedBeaconRawIe(uint8_t *out,size_t capacity,const uint8_t ma
 inline size_t simulatedBeacon(uint8_t *out,size_t capacity,const SimDevice &d,const SimMessages &m,
                               uint8_t counter,uint32_t elapsed,uint8_t channel=6) {
   uint8_t ie[SimMessages::IeSize];m.wifi(ie,counter);
-  return simulatedBeaconRawIe(out,capacity,d.wifiMac,ie,SimMessages::IeSize,elapsed,channel);
+  return simulatedBeaconRawIe(out,capacity,d.wifiMac,ie,SimMessages::IeSize,elapsed,channel,d.beaconSsid);
 }
 inline size_t simulatedGbBeacon(uint8_t *out,size_t capacity,const SimDevice &d,const SimMessages &m,
                                 uint8_t counter,uint32_t elapsed,uint8_t channel=6) {
   uint8_t ie[108];const size_t ieLen=m.wifiGb(ie,counter);
-  return simulatedBeaconRawIe(out,capacity,d.wifiMac,ie,ieLen,elapsed,channel);
+  return simulatedBeaconRawIe(out,capacity,d.wifiMac,ie,ieLen,elapsed,channel,d.beaconSsid);
 }
 struct SimCursor {
   uint16_t index=0;
   uint32_t slots=0,cycles=0,cycleStarted=0,lastCycleMs=0;
   uint16_t unique=0;
+  // Independent per-aircraft monotonic sequence counters (+1 mod 256 per emission, never skipping).
+  uint8_t counters[SimCount]{};
+  uint8_t gbCounters[SimCount]{};
+  uint8_t nextCounter(uint16_t idx, bool gb = false) {
+    if (idx >= SimCount) return uint8_t(cycles);
+    return gb ? gbCounters[idx]++ : counters[idx]++;
+  }
   bool sendTakeoff() const { return (cycles % 3) == 1; }
   void advance(uint32_t now, uint16_t activeCount = SimCount) {
     if (++index >= activeCount) {

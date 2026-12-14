@@ -99,13 +99,17 @@ lab::TxStandard txStandard = lab::TxStandard::Astm;
 lab::Messages txMessages;
 lab::BroadcastClock txClock;
 bool txEnabled = false, resumeMonitoring = false, txWifi = false, txWifiId1 = false;
-uint32_t txStarted = 0, nextBle = 0, lastWifi = 0, txCycles = 0;
-uint8_t blePhase = 0, bleCounters[4]{}, wifiCounter = 0;
+uint32_t txStarted = 0, nextBle = 0, nextWifi = 0, txCycles = 0;
+uint8_t blePhase = 0, bleCounters[4]{}, wifiCounter = 0, wifiGbCounter = 0;
 String txError;
 lab::SimConfig simConfig;
 lab::SimCursor simWifiCursor, simBleCursor;
 bool txSimulation=false;
 uint32_t nextSimWifi=0,nextSimBle=0,simFailures=0;
+bool simPairPending = false, simPairTakeoff = false;
+uint16_t simPairIndex = 0;
+uint32_t simPairDueMs = 0, simPairElapsed = 0;
+lab::TelemetryTime simPairTime{};
 uint8_t statusLedPin=48;
 lab::StatusLed statusLed;
 lab::LedColor appliedLed{};
@@ -360,41 +364,45 @@ bool clearWifiTx() {
   if (ok) txWifi = false;
   return ok;
 }
-bool sendWifiTx() {
-  if (!txMessages.build(txConfig, txClock.at(millis()), txStandard)) return false;
-  const uint8_t cnt = wifiCounter++;
+bool refreshSingleSnapshot(uint32_t now) {
+  const double tSec = txStarted ? double(uint32_t(now - txStarted)) / 1000.0 : 0.0;
+  const auto acc = lab::simDynamicAccuracy(0x51A61E01u, 0, tSec, double(txConfig.height), 80.0, false);
+  const float baroAlt = txConfig.altitude + 6.5f + 0.35f * sinf(float(tSec) / 47.0f);
+  return txMessages.build(txConfig, txClock.at(now), txStandard, &acc, baroAlt);
+}
+bool sendWifiTx(uint32_t now) {
+  if (!refreshSingleSnapshot(now)) return false;
   if (!clearWifiTx()) return false; // This ESP-IDF requires removal before replacing an IE.
   if (txStandard == lab::TxStandard::Gb46750) {
     uint8_t gbIe[110];
-    if (!txMessages.wifiGb(gbIe, cnt)) return false;
+    if (!txMessages.wifiGb(gbIe, wifiGbCounter++)) return false;
     esp_err_t a = esp_wifi_set_vendor_ie(true, WIFI_VND_IE_TYPE_BEACON, WIFI_VND_IE_ID_0, gbIe);
     esp_err_t b = esp_wifi_set_vendor_ie(true, WIFI_VND_IE_TYPE_PROBE_RESP, WIFI_VND_IE_ID_0, gbIe);
     txWifi = a == ESP_OK || b == ESP_OK;
     return a == ESP_OK && b == ESP_OK;
   }
   uint8_t ie[110];
-  txMessages.wifi(ie, cnt, txStandard);
+  txMessages.wifi(ie, wifiCounter++, txStandard);
   esp_err_t a = esp_wifi_set_vendor_ie(true, WIFI_VND_IE_TYPE_BEACON, WIFI_VND_IE_ID_0, ie);
   esp_err_t b = esp_wifi_set_vendor_ie(true, WIFI_VND_IE_TYPE_PROBE_RESP, WIFI_VND_IE_ID_0, ie);
   bool ok = a == ESP_OK && b == ESP_OK;
   txWifi = a == ESP_OK || b == ESP_OK;
   if (ok && txStandard == lab::TxStandard::Dual) {
     uint8_t gbIe[110];
-    const size_t gbIeLen = txMessages.wifiGb(gbIe, cnt);
+    const size_t gbIeLen = txMessages.wifiGb(gbIe, wifiGbCounter++);
     if (!gbIeLen) return false;
     esp_err_t c = esp_wifi_set_vendor_ie(true, WIFI_VND_IE_TYPE_BEACON, WIFI_VND_IE_ID_1, gbIe);
     esp_err_t d = esp_wifi_set_vendor_ie(true, WIFI_VND_IE_TYPE_PROBE_RESP, WIFI_VND_IE_ID_1, gbIe);
     txWifiId1 = (c == ESP_OK || d == ESP_OK);
     // Also inject a standalone GB 46750 Beacon so single-IE scanners receive both standards.
     uint8_t rawBeacon[220];
-    const size_t rawN = lab::simulatedBeaconRawIe(rawBeacon, sizeof(rawBeacon), apMac, gbIe, gbIeLen, millis() - txStarted, Channel);
+    const size_t rawN = lab::simulatedBeaconRawIe(rawBeacon, sizeof(rawBeacon), apMac, gbIe, gbIeLen, now - txStarted, Channel, "");
     if (rawN) esp_wifi_80211_tx(WIFI_IF_AP, rawBeacon, rawN, true);
     ok = ok && c == ESP_OK && d == ESP_OK;
   }
   return ok;
 }
 bool sendBleTx() {
-  if (!txMessages.build(txConfig, txClock.at(millis()), txStandard)) return false;
   int stopped = stopBle();
   if (stopped && stopped != BLE_HS_EALREADY) return false;
   const bool wantLegacy = (txStandard == lab::TxStandard::Astm || txStandard == lab::TxStandard::Gb42590);
@@ -442,28 +450,36 @@ bool nextSimBroadcast(const lab::SimConfig &cfg, lab::SimCursor &cursor, uint32_
   }
   return false;
 }
-bool sendSimWifi(uint32_t now) {
-  const uint32_t elapsed = uint32_t(now - txStarted);
-  lab::SimDevice d; uint16_t active = 1;
-  if (!nextSimBroadcast(simConfig, simWifiCursor, elapsed, now, d, active)) { txWifi = false; return true; }
+bool sendSimWifiFrame(uint16_t idx, const lab::SimDevice &d, uint32_t elapsed, bool takeoff, const lab::TelemetryTime &tSnap) {
   lab::SimMessages messages; uint8_t beacon[256];
-  if (!messages.build(d, simWifiCursor.sendTakeoff(), txClock.at(now), simConfig.standard)) return false;
-  const uint8_t cnt = uint8_t(simWifiCursor.cycles);
+  if (!messages.build(d, takeoff, tSnap, simConfig.standard)) return false;
   if (simConfig.standard != lab::TxStandard::Gb46750) {
+    const uint8_t cnt = simWifiCursor.nextCounter(idx, false);
     size_t n = lab::simulatedBeacon(beacon, sizeof(beacon), d, messages, cnt, elapsed, Channel);
     if (!n || esp_wifi_80211_tx(WIFI_IF_AP, beacon, n, true) != ESP_OK) return false;
   }
   if (simConfig.standard == lab::TxStandard::Gb46750 || simConfig.standard == lab::TxStandard::Dual) {
-    size_t nGb = lab::simulatedGbBeacon(beacon, sizeof(beacon), d, messages, cnt, elapsed, Channel);
+    const uint8_t gbCnt = simWifiCursor.nextCounter(idx, true);
+    size_t nGb = lab::simulatedGbBeacon(beacon, sizeof(beacon), d, messages, gbCnt, elapsed, Channel);
     if (!nGb || esp_wifi_80211_tx(WIFI_IF_AP, beacon, nGb, true) != ESP_OK) return false;
   }
-  txWifi = true; simWifiCursor.sent(now, active); return true;
+  txWifi = true;
+  return true;
+}
+bool sendSimWifi(uint32_t now) {
+  const uint32_t elapsed = uint32_t(now - txStarted);
+  lab::SimDevice d; uint16_t active = 1;
+  if (!nextSimBroadcast(simConfig, simWifiCursor, elapsed, now, d, active)) { txWifi = false; return true; }
+  const uint16_t idx = simWifiCursor.index;
+  if (!sendSimWifiFrame(idx, d, elapsed, simWifiCursor.sendTakeoff(), txClock.at(now))) return false;
+  simWifiCursor.sent(now, active); return true;
 }
 bool sendSimBle(uint32_t now) {
   int stopped = stopBle(); if (stopped && stopped != BLE_HS_EALREADY) return false;
   const uint32_t elapsed = uint32_t(now - txStarted);
   lab::SimDevice d; uint16_t active = 1;
   if (!nextSimBroadcast(simConfig, simBleCursor, elapsed, now, d, active)) return true;
+  const uint16_t idx = simBleCursor.index;
   if (bleTxConfigured && bleTxLegacyMode) {
     if (ble_gap_ext_adv_remove(0) == 0) bleTxConfigured = false;
     else return false;
@@ -478,14 +494,27 @@ bool sendSimBle(uint32_t now) {
     bleTxConfigured = true;
     bleTxLegacyMode = false;
   }
+  const lab::TelemetryTime tSnap = txClock.at(now);
+  const bool takeoff = simBleCursor.sendTakeoff();
   lab::SimMessages messages; uint8_t ad[lab::SimMessages::MaxExtAdSize];
-  if (!messages.build(d, simBleCursor.sendTakeoff(), txClock.at(now), simConfig.standard)) return false;
+  if (!messages.build(d, takeoff, tSnap, simConfig.standard)) return false;
   ble_addr_t addr{}; addr.type = BLE_ADDR_RANDOM; for (size_t i = 0; i < 6; ++i) addr.val[i] = d.bleMac[5 - i];
   if (ble_gap_ext_adv_set_addr(0, &addr)) return false;
-  const size_t adLen = messages.blePayload(ad, uint8_t(simBleCursor.cycles));
+  const uint8_t bleCnt = simBleCursor.nextCounter(idx, simConfig.standard == lab::TxStandard::Gb46750);
+  const size_t adLen = messages.blePayload(ad, bleCnt);
   if (!adLen) return false;
   os_mbuf *data = ble_hs_mbuf_from_flat(ad, adLen); if (!data) return false;
   if (ble_gap_ext_adv_set_data(0, data) || ble_gap_ext_adv_start(0, 0, 0)) return false;
+  // Cross-link pairing: when Wi-Fi is also enabled, emit a matching Wi-Fi Beacon for the
+  // same aircraft 2..12 ms later using the exact same telemetry snapshot & timestamp epoch.
+  if (simConfig.wifi) {
+    simPairPending = true;
+    simPairIndex = idx;
+    simPairTakeoff = takeoff;
+    simPairElapsed = elapsed;
+    simPairTime = tSnap;
+    simPairDueMs = now + 2u + (esp_random() % 11u);
+  }
   simBleCursor.sent(now, active); return true;
 }
 void stopTx(const String &reason) {
@@ -515,14 +544,15 @@ bool prepareTx() {
 bool startSimulation(const lab::SimConfig &config) {
   if(!lab::valid(config)){txError="模拟参数无效";return false;}
   if(!prepareTx())return false;
-  simConfig=config;simWifiCursor={};simBleCursor={};simFailures=0;txCycles=0;
+  simConfig=config;simWifiCursor={};simBleCursor={};simFailures=0;txCycles=0;simPairPending=false;
   txSimulation=true;txEnabled=true;txError="";txStarted=millis();
   simWifiCursor.cycleStarted=simBleCursor.cycleStarted=txStarted;
   if((config.wifi && !sendSimWifi(txStarted)) || (config.ble && !sendSimBle(txStarted))){
     ++simFailures;stopTx("模拟发射启动失败，已停止");return false;
   }
   const uint16_t initActive=lab::simActiveCount(simConfig,0);
-  nextSimWifi=txStarted+lab::simSlotMs(simConfig,false,initActive);nextSimBle=txStarted+lab::simSlotMs(simConfig,true,initActive);
+  nextSimWifi=txStarted+lab::simJitteredSlotMs(simConfig,false,initActive,esp_random());
+  nextSimBle=txStarted+lab::simJitteredSlotMs(simConfig,true,initActive,esp_random());
   updateStatusLed();
   Serial.printf("SIM started count=%u seed=%08lx WiFi=%d BLE5=%d duration=%u\n",config.count,(unsigned long)config.seed,config.wifi,config.ble,config.duration);
   return true;
@@ -531,12 +561,14 @@ bool startTx(const lab::Config &config, lab::TxStandard std = txStandard) {
   lab::Messages built;
   if (!built.build(config, txClock.at(millis()), std)) { txError = "无法编码发射参数"; return false; }
   if(!prepareTx())return false;
-  txSimulation=false;
+  txSimulation=false;simPairPending=false;
   txConfig = config; txStandard = std; txMessages = built; txError = "";
-  blePhase = 0; memset(bleCounters, 0, sizeof(bleCounters)); wifiCounter = 0; txCycles = 0;
+  blePhase = 0; memset(bleCounters, 0, sizeof(bleCounters)); wifiCounter = 0; wifiGbCounter = 0; txCycles = 0;
+  txStarted = millis(); txEnabled = true;
+  if (!sendWifiTx(txStarted) || !sendBleTx()) { stopTx("发射启动失败，请重试"); return false; }
   txEnabled = true;
-  if (!sendWifiTx() || !sendBleTx()) { stopTx("发射启动失败，请重试"); return false; }
-  txEnabled = true; txStarted = millis(); nextBle = txStarted + 240; lastWifi = txStarted;
+  nextBle = txStarted + 222u + (esp_random() % 47u);
+  nextWifi = txStarted + 965u + (esp_random() % 81u);
   updateStatusLed();
   Serial.printf("TX started single target std=%s BLE=%d WiFi=%d duration=%u\n", lab::txStandardName(txStandard), bleTxActive(), txWifi, txConfig.duration);
   return true;
@@ -547,24 +579,35 @@ void tickTx() {
   if (uint32_t(now - txStarted) >= uint32_t(txSimulation?simConfig.duration:txConfig.duration)*1000) { stopTx(); return; }
   if(txSimulation){
     const uint16_t active=lab::simActiveCount(simConfig,uint32_t(now-txStarted));
+    if (simPairPending && simConfig.wifi && int32_t(now - simPairDueMs) >= 0) {
+      simPairPending = false;
+      lab::SimDevice pd;
+      if (lab::simulatedDevice(simConfig, simPairIndex, simPairElapsed, pd) && pd.broadcasting) {
+        if (!sendSimWifiFrame(simPairIndex, pd, simPairElapsed, simPairTakeoff, simPairTime)) {
+          ++simFailures; stopTx("模拟 Wi-Fi 配对发射失败，已结束测试"); return;
+        }
+        ++simWifiCursor.slots;
+        if (simPairIndex + 1 > simWifiCursor.unique) simWifiCursor.unique = simPairIndex + 1;
+      }
+    }
     if(simConfig.wifi && int32_t(now-nextSimWifi)>=0){
-      nextSimWifi=now+lab::simSlotMs(simConfig,false,active);
+      nextSimWifi=now+lab::simJitteredSlotMs(simConfig,false,active,esp_random());
       if(!sendSimWifi(now)){++simFailures;stopTx("模拟 Wi-Fi 发射失败，已结束测试");return;}
     }
     if(simConfig.ble && int32_t(now-nextSimBle)>=0){
-      nextSimBle=now+lab::simSlotMs(simConfig,true,active);
+      nextSimBle=now+lab::simJitteredSlotMs(simConfig,true,active,esp_random());
       if(!sendSimBle(now)){++simFailures;stopTx("模拟 BLE 5 发射失败，已结束测试");return;}
     }
     txCycles=simConfig.wifi?simWifiCursor.cycles:simBleCursor.cycles;
     return;
   }
-  if (int32_t(now-nextBle) >= 0) {
-    nextBle = now + 240;
-    if (!sendBleTx()) { stopTx("BLE 发射异常，已结束测试"); return; }
+  if (int32_t(now - nextWifi) >= 0) {
+    nextWifi = now + 965u + (esp_random() % 81u);
+    if (!sendWifiTx(now)) { stopTx("Wi-Fi 发射异常，已结束测试"); return; }
   }
-  if (uint32_t(now-lastWifi) >= 1000) {
-    lastWifi = now;
-    if (!sendWifiTx()) stopTx("Wi-Fi 发射异常，已结束测试");
+  if (int32_t(now - nextBle) >= 0) {
+    nextBle = now + 222u + (esp_random() % 47u);
+    if (!sendBleTx()) { stopTx("BLE 发射异常，已结束测试"); return; }
   }
 }
 String escape(const String &s) {
@@ -888,7 +931,7 @@ void sendObservations() {
 void sendDiagnostics() {
   lastHttpAt=millis();server.client().setNoDelay(true);server.sendHeader("Cache-Control","no-store");
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);server.send(200,"application/json; charset=utf-8","");
-  server.sendContent(String("{\"version\":\"2.29\",\"capture\":")+captureSummary()+
+  server.sendContent(String("{\"version\":\"2.30\",\"capture\":")+captureSummary()+
     ",\"bleReports\":"+String(bleReports.load())+",\"bleExtendedReports\":"+String(bleExtendedReports.load())+
     ",\"wifiReports\":"+String(wifiReports.load())+",\"bleScanError\":"+String(bleScanError)+
     ",\"wifiScanError\":"+String(wifiScanError)+",\"fragmentDiscards\":"+String(fragments.discarded)+",\"fragmentTruncations\":"+String(fragments.truncated)+
@@ -928,7 +971,7 @@ void onPost(const char *path, WebServer::THandlerFunction handler) {
 }
 void configureWeb() {
   server.on("/api/health",HTTP_GET,[](){
-    sendJson(200,String("{\"version\":\"2.29\",\"uptimeMs\":")+String(millis())+
+    sendJson(200,String("{\"version\":\"2.30\",\"uptimeMs\":")+String(millis())+
       ",\"heap\":"+String(ESP.getFreeHeap())+",\"minHeap\":"+String(ESP.getMinFreeHeap())+
       ",\"largestBlock\":"+String(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT))+
       ",\"localOnlyDhcp\":"+(localOnlyDhcp?"true":"false")+",\"apDisconnects\":"+String(apDisconnects)+"}");
@@ -1247,7 +1290,7 @@ void probe(void *) {
 
 void setup() {
   Serial.begin(115200);initializeStatusLed();delay(600);
-  Serial.printf("\nRID Workbench 2.29 | flash=%u psram=%u reset=%d\n", ESP.getFlashChipSize(), ESP.getPsramSize(), int(esp_reset_reason()));
+  Serial.printf("\nRID Workbench 2.30 | flash=%u psram=%u reset=%d\n", ESP.getFlashChipSize(), ESP.getPsramSize(), int(esp_reset_reason()));
   pinMode(0, INPUT_PULLUP);
   rxQueue = xQueueCreate(48, sizeof(rid::Frame));
   if (!rxQueue) { Serial.println("FATAL: receive queue allocation failed"); return; }
@@ -1350,7 +1393,7 @@ void loop() {
       txEnabled, bleTxActive(), txWifi, (unsigned long)bleReports.load(), (unsigned long)wifiReports.load(), (unsigned long)bleExtendedReports.load(), (unsigned long)bleCodedReports.load(), (unsigned long)sweeps, wifiScanError, (unsigned long)wifiChannelMask.load());
     if (c == 'i') Serial.printf("SIM mode=%d wifiDevices=%u bleDevices=%u wifiFrames=%lu bleSlots=%lu wifiCycles=%lu bleCycles=%lu wifiCycleMs=%lu bleCycleMs=%lu failures=%lu\n",
       txSimulation,simWifiCursor.unique,simBleCursor.unique,(unsigned long)simWifiCursor.slots,(unsigned long)simBleCursor.slots,(unsigned long)simWifiCursor.cycles,(unsigned long)simBleCursor.cycles,(unsigned long)simWifiCursor.lastCycleMs,(unsigned long)simBleCursor.lastCycleMs,(unsigned long)simFailures);
-    if(c=='i')Serial.println(String("VERSION 2.29 catalog=")+rid::ModelCatalogVersion+" prefixes="+String(sizeof(rid::SerialModels)/sizeof(rid::SerialModels[0])));
+    if(c=='i')Serial.println(String("VERSION 2.30 catalog=")+rid::ModelCatalogVersion+" prefixes="+String(sizeof(rid::SerialModels)/sizeof(rid::SerialModels[0])));
     if(c=='i')Serial.println(String("RECEPTION ")+receptionProgress());
     if(c=='i')Serial.println(String("RADIO " )+radioSettingsJson());
     if(c=='i')Serial.printf("LED pin=%u mode=%s on=%d periodMs=2000\n",statusLedPin,lab::ledModeName(statusLed.mode),appliedLed.r || appliedLed.g);

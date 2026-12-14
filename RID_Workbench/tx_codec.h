@@ -43,25 +43,47 @@ struct TelemetryTime {
   uint64_t unixMs = 0;
   bool valid() const { return isfinite(seconds) && seconds >= 0 && seconds < 3600 && since2019; }
 };
+struct TelemetryAccuracy {
+  uint8_t horiz = ODID_HOR_ACC_10_METER;
+  uint8_t vert = ODID_VER_ACC_3_METER;
+  uint8_t baro = ODID_VER_ACC_UNKNOWN;
+  uint8_t speed = ODID_SPEED_ACC_1_METERS_PER_SECOND;
+  uint8_t time = ODID_TIME_ACC_0_1_SECOND;
+};
 // The browser supplies UTC even when offline. Never persist or substitute uptime for UTC.
 struct BroadcastClock {
   uint64_t unixMs = 0;
   uint32_t syncedAt = 0;
+  mutable uint64_t lastEmittedMs = 0;
   static constexpr uint64_t MinUnixMs = 1577836800000ULL, MaxUnixMs = 4102444800000ULL;
   bool sync(uint64_t value, uint32_t now) {
     if (value < MinUnixMs || value >= MaxUnixMs) return false;
+    // Preserve monotonicity if browser resyncs slightly behind an already-broadcast timestamp.
+    if (lastEmittedMs && value < lastEmittedMs && (lastEmittedMs - value) < 10000ULL) {
+      value = lastEmittedMs;
+    } else if (lastEmittedMs && value < lastEmittedMs) {
+      lastEmittedMs = 0;
+    }
     unixMs = value; syncedAt = now; return true;
+  }
+  static TelemetryTime fromUnixMs(uint64_t utcMs) {
+    if (utcMs < MinUnixMs || utcMs >= MaxUnixMs) return {};
+    // Quantize down to 100 ms so Location (0.1 s past hour), System (UTC s since 2019),
+    // and GB 46750 (Unix ms) share one exact epoch even across UTC hour boundaries.
+    const uint64_t qMs = (utcMs / 100ULL) * 100ULL;
+    TelemetryTime result;
+    result.seconds = float((qMs % 3600000ULL) / 100ULL) / 10.0f;
+    result.since2019 = uint32_t(qMs / 1000ULL - 1546300800ULL);
+    result.unixMs = qMs;
+    return result;
   }
   TelemetryTime at(uint32_t now) const {
     const uint32_t age = now - syncedAt;
     if (!unixMs || age > 86400000UL) return {};
-    const uint64_t utc = unixMs + age;
-    TelemetryTime result;
-    // Quantize down before encoding so 3599.999 cannot round into the next hour.
-    result.seconds = float((utc % 3600000ULL) / 100) / 10.0f;
-    result.since2019 = uint32_t(utc / 1000 - 1546300800ULL);
-    result.unixMs = utc;
-    return result;
+    uint64_t utc = unixMs + age;
+    if (utc < lastEmittedMs) utc = lastEmittedMs;
+    lastEmittedMs = utc;
+    return fromUnixMs(utc);
   }
 };
 // Nominal simulation accuracy classes, not measurements of this ESP32 or GNSS hardware.
@@ -123,18 +145,22 @@ inline bool restoreConfig(const void *bytes, size_t size, Config &out) {
   if (!valid(next)) return false;
   out = next; return true;
 }
-inline void simulatedLocation(ODID_Location_data &loc, const Config &c, const TelemetryTime &time) {
+inline void simulatedLocation(ODID_Location_data &loc, const Config &c, const TelemetryTime &time,
+                              const TelemetryAccuracy *acc = nullptr, float baroAlt = INV_ALT) {
   odid_initLocationData(&loc);
   loc.Status = c.height == 0 && c.verticalSpeed == 0 ? ODID_STATUS_GROUND : ODID_STATUS_AIRBORNE;
   loc.Latitude = c.lat; loc.Longitude = c.lon; loc.AltitudeGeo = c.altitude;
+  if (isfinite(baroAlt) && baroAlt >= -999.5f && baroAlt <= 31767.5f) loc.AltitudeBaro = baroAlt;
   loc.HeightType = ODID_HEIGHT_REF_OVER_TAKEOFF; loc.Height = c.height;
   loc.Direction = c.heading == 360 ? 0 : c.heading;
   loc.SpeedHorizontal = c.speed; loc.SpeedVertical = c.verticalSpeed;
-  loc.HorizAccuracy = (c.lat || c.lon) ? ODID_HOR_ACC_10_METER : ODID_HOR_ACC_UNKNOWN;
-  loc.VertAccuracy = ODID_VER_ACC_3_METER;
-  loc.SpeedAccuracy = ODID_SPEED_ACC_1_METERS_PER_SECOND;
+  const TelemetryAccuracy a = acc ? *acc : TelemetryAccuracy{};
+  loc.HorizAccuracy = (c.lat || c.lon) ? static_cast<ODID_Horizontal_accuracy_t>(a.horiz) : ODID_HOR_ACC_UNKNOWN;
+  loc.VertAccuracy = static_cast<ODID_Vertical_accuracy_t>(a.vert);
+  loc.BaroAccuracy = (loc.AltitudeBaro > INV_ALT) ? static_cast<ODID_Vertical_accuracy_t>(a.baro ? a.baro : ODID_VER_ACC_10_METER) : ODID_VER_ACC_UNKNOWN;
+  loc.SpeedAccuracy = static_cast<ODID_Speed_accuracy_t>(a.speed);
   loc.TimeStamp = time.valid() ? time.seconds : INV_TIMESTAMP;
-  loc.TSAccuracy = time.valid() ? ODID_TIME_ACC_0_1_SECOND : ODID_TIME_ACC_UNKNOWN;
+  loc.TSAccuracy = time.valid() ? static_cast<ODID_Timestamp_accuracy_t>(a.time ? a.time : ODID_TIME_ACC_0_1_SECOND) : ODID_TIME_ACC_UNKNOWN;
 }
 inline void extractUinTail8(const char *opId, char out[9]) {
   memset(out, 0, 9);
@@ -161,7 +187,8 @@ inline DroneClass_t classifyModelForGb(const char *model) {
 }
 inline size_t buildGb46750Payload(const Config &c, double gcsLat, double gcsLon, float gcsAlt,
                                   bool takeoffPos, const char *model, const TelemetryTime &time,
-                                  uint8_t *out, size_t cap) {
+                                  uint8_t *out, size_t cap,
+                                  const TelemetryAccuracy *acc = nullptr, float baroAlt = INV_ALT) {
   DroneRIDData_t gb{};
   size_t snLen = strnlen(c.uasId, 20);
   for (size_t i = 0; i < snLen; ++i) {
@@ -186,15 +213,21 @@ inline size_t buildGb46750Payload(const Config &c, double gcsLat, double gcsLon,
   gb.rel_alt = c.height;
   gb.has_v_speed = true;
   gb.vertical_speed = c.verticalSpeed;
-  gb.has_pressure_alt = false;
-  gb.pressure_alt = c.altitude;
+  if (isfinite(baroAlt) && baroAlt >= -999.5f && baroAlt <= 31767.5f) {
+    gb.has_pressure_alt = true;
+    gb.pressure_alt = baroAlt;
+  } else {
+    gb.has_pressure_alt = false;
+    gb.pressure_alt = c.altitude;
+  }
   gb.op_status = (c.height == 0 && c.verticalSpeed == 0) ? OP_STATUS_GROUND : OP_STATUS_AIR;
   gb.coord_system = COORD_CGCS2000;
-  gb.horizontal_accuracy = (c.lat != 0 || c.lon != 0) ? 10 : 0;
-  gb.vertical_accuracy = 5;
-  gb.speed_accuracy = 3;
+  const TelemetryAccuracy a = acc ? *acc : TelemetryAccuracy{};
+  gb.horizontal_accuracy = (c.lat != 0 || c.lon != 0) ? a.horiz : 0;
+  gb.vertical_accuracy = a.vert;
+  gb.speed_accuracy = a.speed;
   gb.timestamp_ms = time.valid() ? time.unixMs : 0;
-  gb.timestamp_accuracy = time.valid() ? 1 : 0;
+  gb.timestamp_accuracy = time.valid() ? (a.time ? a.time : 1) : 0;
   size_t len = 0;
   if (CN46750_RID_Encode(&gb, out, cap, &len) != RID_OK) return 0;
   return len;
@@ -203,13 +236,14 @@ struct Messages {
   uint8_t data[4][25]{};
   uint8_t gbData[96]{};
   size_t gbLen = 0;
-  bool build(const Config &c, const TelemetryTime &time = {}, TxStandard std = TxStandard::Astm) {
+  bool build(const Config &c, const TelemetryTime &time = {}, TxStandard std = TxStandard::Astm,
+             const TelemetryAccuracy *acc = nullptr, float baroAlt = INV_ALT) {
     if (!valid(c)) return false;
     ODID_BasicID_data basic; odid_initBasicIDData(&basic);
     basic.UAType = ODID_UATYPE_HELICOPTER_OR_MULTIROTOR;
     basic.IDType = ODID_IDTYPE_SERIAL_NUMBER;
     memcpy(basic.UASID, c.uasId, sizeof(basic.UASID));
-    ODID_Location_data loc; simulatedLocation(loc, c, time);
+    ODID_Location_data loc; simulatedLocation(loc, c, time, acc, baroAlt);
     ODID_System_data system; odid_initSystemData(&system);
     system.OperatorLocationType = ODID_OPERATOR_LOCATION_TYPE_FIXED;
     system.OperatorLatitude = c.opLat; system.OperatorLongitude = c.opLon;
@@ -225,7 +259,7 @@ struct Messages {
     if (std == TxStandard::Gb42590) {
       for (size_t i = 0; i < 4; ++i) data[i][0] = uint8_t((data[i][0] & 0xF0u) | 0x01u);
     }
-    gbLen = buildGb46750Payload(c, c.opLat, c.opLon, c.opAltitude, false, nullptr, time, gbData, sizeof(gbData));
+    gbLen = buildGb46750Payload(c, c.opLat, c.opLon, c.opAltitude, false, nullptr, time, gbData, sizeof(gbData), acc, baroAlt);
     if ((std == TxStandard::Gb46750 || std == TxStandard::Dual) && !gbLen) return false;
     return true;
   }
