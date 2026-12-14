@@ -7,4 +7,4 @@
 - `RID_Workbench/map_picker.h` 的简化海岸线基于 Natural Earth；数据来源和使用限制见 `RID_Workbench/OFFLINE_MAP.md`。
 - `RID_Workbench/MODEL_CODES.json` 和 `model_codes.h` 的型号对应依据列于 `RID_Workbench/MODEL_LOOKUP.md` 和数据条目中的来源链接。原始第三方响应和采集脚本未随此整理版分发；请访问各来源核验数据和再分发条件。
 
-以上第三方许可不自动赋予本项目其余原创代码的使用许可。项目所有者尚需确定其原创部分的许可证并确认拥有发布权。
+以上第三方许可各自适用于对应的第三方组件；本项目其余原创代码遵循仓库根目录 `LICENSE`（MIT License）发布。

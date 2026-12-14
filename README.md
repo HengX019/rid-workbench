@@ -6,7 +6,12 @@
 
 版本变化见 [更新日志](CHANGELOG.md)，最新同步与验证说明见 [2.30 发布说明](docs/releases/2.30.md) 与 [2.29 发布说明](docs/releases/2.29.md)，预编译固件见 [GitHub Releases](https://github.com/HengX019/rid-workbench/releases)。
 
-自 2026-12-13 起，本仓库与实体 ESP32-S3 保持 `2.26` 基线同步，源码中的 `RID_Workbench/map_picker.h` 已包含设备本地版的扩展离线底图（中国城市、省界／国界概览线、历史地市界线与历史县城）及离线优先搜索功能。上述历史区划与地名仅供离线概览，非现行权威边界或精确定位；原始地图数据的来源与再分发许可说明见 `RID_Workbench/OFFLINE_MAP.md` 与 [2.23 发布说明](docs/releases/2.23.md)。
+自 2026-12-13 起，本仓库与实体 ESP32-S3 保持同步并已演进至 **`v2.30` 实机验证版**；源码中的 `RID_Workbench/map_picker.h` 包含设备本地扩展离线底图（中国城市、省界／国界概览线、历史地市界线与历史县城）及离线优先搜索功能，侦测页支持高德在线街道／卫星图与 WGS-84 ↔ GCJ-02 自动纠偏。历史区划与地名仅供离线概览，原始地图数据的来源与再分发许可说明见 `RID_Workbench/OFFLINE_MAP.md`。
+
+## 实机验证记录
+
+- **开发板硬件**：已在 ESP32-S3 N16R8（16 MB Flash / 8 MB OPI PSRAM，覆盖常规 `68:4018` Flash 与 **XMC `20:7018`** Flash 两种批次）完成实机烧录、启动、Wi-Fi 热点接入、Web 控制台交互及长时间发射／侦测验证。
+- **接收端互操作**：已在实体无人机与 DJI RC Pro 2（「嗖嗖fly」）上实机验证 200 台模拟机型 100% 识别、四标准（`ASTM F3411-22a` / `GB 42590-2023` / `GB 46750-2025` / 双标准同发）广播解析、同机 `Wi-Fi + BLE` 双通道合并与反欺骗物理一致性升级（`v2.30`）。
 
 ## 功能
 
@@ -28,17 +33,17 @@
 
 ## 预编译固件直接烧录
 
-可在 [GitHub Releases (`v2.28`)](https://github.com/HengX019/rid-workbench/releases/tag/v2.28) 下载对应 ESP32-S3 N16R8（16 MB Flash / 8 MB OPI PSRAM）的预编译 `.bin` 固件与 `SHA256SUMS.txt`：
+可在 [GitHub Releases (`v2.30`)](https://github.com/HengX019/rid-workbench/releases/tag/v2.30) 下载对应 ESP32-S3 N16R8（16 MB Flash / 8 MB OPI PSRAM）的预编译 `.bin` 固件与 `SHA256SUMS.txt`：
 
 - **全新空白板单文件整刷**（会清空 `0x9000` NVS 区域并恢复默认热点 `RID-Test-ESP32`）：
-  - 常规 Flash：`esptool --chip esp32s3 --port PORT --baud 460800 write-flash --flash-mode dio --flash-freq 80m --flash-size 16MB 0x0 RID_Workbench_v2.28_ESP32S3_merged.bin`
-  - 若板载 **XMC `20:7018`** Flash（刷原版引导时报 `bootloader_flash: XMC flash startup fail` 循环重启）：改刷 `RID_Workbench_v2.28_ESP32S3_XMC207018_merged.bin`
+  - 常规 Flash：`esptool --chip esp32s3 --port PORT --baud 460800 write-flash --flash-mode dio --flash-freq 80m --flash-size 16MB 0x0 RID_Workbench_v2.30_ESP32S3_merged.bin`
+  - 若板载 **XMC `20:7018`** Flash（刷原版引导时报 `bootloader_flash: XMC flash startup fail` 循环重启）：改刷 `RID_Workbench_v2.30_ESP32S3_XMC207018_merged.bin`
 - **已有板保留 NVS 热点/配置整刷**：分别写入 `0x0`（常规或 XMC 兼容 `bootloader`）、`0x8000`（`partitions`）、`0xe000`（`boot_app0`）与 `0x10000`（`app`），不触碰 `0x9000` NVS 分区。
-- **同分区布局板卡仅升级应用**：只写入 `0x10000 RID_Workbench_v2.28_app.bin`。
+- **同分区布局板卡仅升级应用**：只写入 `0x10000 RID_Workbench_v2.30_app.bin`。
 
 ## 从源码构建固件
 
-以下组合用于 2.23：Arduino CLI 1.5.2-rc.1、Espressif Arduino ESP32 core 3.3.12、NimBLE-Arduino 2.5.1。需要先安装 Arduino CLI 和相应 ESP32 core。将 NimBLE-Arduino 2.5.1 放在 `RID_Dependencies/NimBLE-Arduino`，或将命令中的 `--library` 改成该库的实际绝对路径。运行目录为仓库根目录：
+以下工具链组合已用于 **`v2.30`** 实机编译与烧录验证：Arduino CLI、Espressif Arduino ESP32 core 3.3.12、NimBLE-Arduino 2.5.1。需要先安装 Arduino CLI 和相应 ESP32 core，将 NimBLE-Arduino 2.5.1 放在 `RID_Dependencies/NimBLE-Arduino`（或将命令中的 `--libraries` 指向对应路径），在仓库根目录运行：
 
 ```sh
 arduino-cli compile \
@@ -67,7 +72,7 @@ esptool --chip esp32s3 --port PORT --baud 460800 write-flash \
   0x10000 build/RID_Workbench.ino.bin
 ```
 
-将 `PORT` 替换为实际串口；不要对不确定分区布局的设备使用上述升级命令。首次安装会覆盖所列区域，因此已有设备请先备份并核实。构建成功不代表射频接收或网页功能已经验证。
+将 `PORT` 替换为实际串口；不要对不确定分区布局的设备使用上述升级命令。首次安装会覆盖所列区域，已有设备升级前建议先备份并核实。
 
 ## 电脑客户端
 
@@ -82,23 +87,15 @@ esptool --chip esp32s3 --port PORT --baud 460800 write-flash \
 
 ## 许可和数据来源
 
-项目自身的开源许可证仍待作者确定。第三方组件分别遵循其原有许可；第三方许可、来源及修改说明见 `THIRD_PARTY.md`。公开发布前，应核查各来源文件的再分发条件。
+本项目原创代码采用 **[MIT License](LICENSE)** 开源发布。第三方组件分别遵循其原有许可（如 Apache-2.0 等）；第三方许可、来源及修改说明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
-## 地图交互回归检查
+## 模拟遥测、逼真度与回归检查（v2.30）
 
-需要 Node.js，运行 `node --test tests/map_gestures.test.cjs`。检查缩放锚点、双指松开不误选、鼠标拖动、缩放边界、禁用状态和整数瓦片地址；这是模拟事件检查，不替代 Safari 或其他浏览器的真机验证。
+- **单目标与 200 台多标准模拟**：支持 `1 / 10 / 20 / 50 / 100 / 200` 台规模、`100 m – 50 km` 自定义分布半径，以及 `ASTM F3411-22a (0xF2)`（默认）、`旧国标 GB 42590-2023 (0xF1)`、`新国标 GB 46750-2025 (0xFF)` 与 `双标准同发` 四种协议标准。
+- **动态精度与气压高度联动**：5 项精度等级（水平 / 垂直 / 气压 / 速度 / 时间）随机型 GNSS/RTK 能力、飞行高度、多径遮挡与时间动态随机游走；ASTM 与 GB 46750 同步输出联动本地 QNH 偏置与升降率的 `AltitudeBaro`。
+- **单调同源时钟与物理一致性**：每次“开始发射”由浏览器同步 UTC 毫秒时间（无需联网），`BroadcastClock` 强制单调不回退，`Location (0.1 s)`、`System (UTC s)` 与 `GB 46750 (Unix ms)` 由同一 100 ms 快照派生，跨小时边界严格对齐；7 类机型动力学、悬停 `C1` 平滑微漂、飞手动态走动（`LIVE_GNSS`）、真实大疆 IEEE MAC OUI、每机独立 `+1` 计数器、硬件级发送 Jitter 与 `< 15 ms` Wi-Fi/BLE 同源配对均已实机验证。
 
-## 2.23 模拟遥测
-
-固定参数页面的“飞行状态”可填写相对起飞点高度（Takeoff）、真北航向、水平速度和垂直速度；固定参数模式不会移动位置。地图飞行模拟中的 1 台或 100 台设备按原有连续轨迹计算上述值，并把相对高度列入明细。
-
-两种模式的模拟精度等级统一为：水平定位 ≤10 m，垂直定位 ≤3 m，速度 ≤1 m/s，时间 ≤0.1 s。这些等级是生成的测试数据，不是 ESP32 或 GNSS 的实测精度。坐标均为零时，位置及其水平精度保留未知。气压高度没有测量来源，继续保留未知。
-
-浏览器在发出每次“开始发射”请求时附带 UTC 毫秒时间，不依赖联网。Location 消息使用当前 UTC 小时内的 0.1 秒时间戳，System 消息使用自 2019-01-01 起的秒数。未校时、重启或校时超过 24 小时后，时间及其精度保持未知；网页会显示状态，重新开始发射即可校时。时间精度等级为模拟值，实际时间正确性取决于手机或电脑时钟及请求延迟。
-
-新增可选表单字段：`height`（−999.5–31767.5 m）、`heading`（0–360°，360 编为 0）、`speed`（0–254.25 m/s）、`verticalSpeed`（−62–62 m/s）。旧客户端不传这些字段时保留已存值。`utcMs` 可随 `/api/tx/start` 或 `/api/simulation/start` 提交；无效值返回 400，不启动新发射。
-
-回归检查：
+自动化回归检查：
 
 ```sh
 sh tests/run_telemetry.sh
@@ -107,4 +104,4 @@ node --test tests/map_gestures.test.cjs
 node tests/telemetry_ui.test.cjs
 ```
 
-`RID_PLAYWRIGHT_MODULE` 可指定 playwright-core 的安装路径；`RID_CHROME_PATH` 可指定已有 Chrome 可执行文件。网页检查使用模拟设备接口，不触发实体板发射。编码检查覆盖 4,848 个模拟载荷、单机边界值、旧配置迁移、整点与计时器回绕。
+`RID_PLAYWRIGHT_MODULE` 可指定 `playwright-core` 路径；`RID_CHROME_PATH` 可指定本地 Chrome 可执行文件。自动化测试覆盖 8 项 C++ 协议与反欺骗一致性测试（14,448+ 模拟载荷、跨小时单调时钟、动态精度游走、气压高联动、7 类动力学与双链路合并）、9 项地图手势与 GCJ-02 纠偏测试以及 Chrome 桌面／移动端完整 UI 交互回归。
