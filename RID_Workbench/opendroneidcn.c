@@ -488,9 +488,8 @@ RID_Status_t CN46750_RID_Encode(const DroneRIDData_t *data,
         return RID_ERR_PARAM;
     }
 
-    /* --- Validate mandatory string fields are non-empty --- */
-    if (data->sn[0]  == '\0' ||
-        data->uin[0] == '\0') {
+    /* --- Validate mandatory SN is non-empty (GB Table 3 allows NULL UIN when unregistered) --- */
+    if (data->sn[0] == '\0') {
         return RID_ERR_PARAM;
     }
 

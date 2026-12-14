@@ -95,9 +95,10 @@ uint8_t apMac[6];
 uint32_t rebootAt = 0;
 TaskHandle_t probeTask = nullptr;
 lab::Config txConfig;
+lab::TxStandard txStandard = lab::TxStandard::Astm;
 lab::Messages txMessages;
 lab::BroadcastClock txClock;
-bool txEnabled = false, resumeMonitoring = false, txWifi = false;
+bool txEnabled = false, resumeMonitoring = false, txWifi = false, txWifiId1 = false;
 uint32_t txStarted = 0, nextBle = 0, lastWifi = 0, txCycles = 0;
 uint8_t blePhase = 0, bleCounters[4]{}, wifiCounter = 0;
 String txError;
@@ -130,7 +131,7 @@ uint32_t lastSweepMs=0;
 std::atomic<int> rssiFloor{-127};
 std::atomic<uint32_t> filteredReports{0};
 std::atomic<int> lastRxChannel{0};
-bool bleTxConfigured=false;
+bool bleTxConfigured=false,bleTxLegacyMode=true;
 bool bleTxActive(){return bleTxConfigured && ble_gap_ext_adv_active(0);}
 int stopBle(){return bleTxActive()?ble_gap_ext_adv_stop(0):0;}
 void stopTx(const String &reason = "");
@@ -209,7 +210,8 @@ String radioSettingsJson(){
 }
 
 void enqueue(const uint8_t *mac, uint8_t source, int rssi, const uint8_t *data, size_t n,
-             uint8_t protocol, uint8_t transport, uint8_t channel=0, uint8_t phy=0) {
+             uint8_t protocol, uint8_t transport, uint8_t channel=0, uint8_t phy=0,
+             const rid::FrameMeta &meta = {}) {
   if (!monitoring.load() || !rxQueue || n > rid::MaxPayload || protocol > 2) return;
   if ((protocol == 0 && !rid::validPayload(data, n)) ||
       (protocol == 1 && rid::cnPacketSize(data, n) != n) ||
@@ -220,6 +222,9 @@ void enqueue(const uint8_t *mac, uint8_t source, int rssi, const uint8_t *data, 
   memcpy(f.mac, mac, 6);
   f.source=source; f.rssi=rssi; f.length=n; f.received=millis();
   f.protocol=protocol; f.transport=transport; f.channel=channel; f.phy=phy;
+  f.hasCounter=meta.hasCounter; f.counter=meta.counter;
+  memcpy(f.oui, meta.oui, 3);
+  memcpy(f.ssid, meta.ssid, sizeof(f.ssid));
   memcpy(f.payload,data,n);
   if (xQueueSend(rxQueue,&f,0)!=pdTRUE) ++dropped;else ++rxStages[QueuedPayload];
 }
@@ -249,7 +254,7 @@ int bleCallback(ble_gap_event *event, void *) {
   }
   if(data && transport){++rxStages[BleAssembled];captureRaw(mac,0,1,rssi,data,length,0,phy,event->ext_disc.data_status,event->ext_disc.props,event->ext_disc.sid,event->ext_disc.addr.type,event->ext_disc.prim_phy,event->ext_disc.sec_phy);}
   if(data){for(size_t pos=0;pos<length;){size_t len=data[pos];if(!len)break;if(len>length-pos-1){++rxStages[BadAd];break;}pos+=len+1;}}
-  if(data)rid::advertising(data,length,[&](const uint8_t *p,size_t n,uint8_t protocol){enqueue(mac,0,rssi,p,n,protocol,transport,0,phy);});
+  if(data)rid::advertising(data,length,[&](const uint8_t *p,size_t n,uint8_t protocol,const rid::FrameMeta &meta){enqueue(mac,0,rssi,p,n,protocol,transport,0,phy,meta);});
   return 0;
 }
 void startBleScan() {
@@ -279,7 +284,7 @@ void wifiCallback(void *buffer,wifi_promiscuous_pkt_type_t type) {
       pos+=size+2;
     }
   }
-  rid::wifiFrame(frame,n-4,[&](const uint8_t *p,size_t len,uint8_t proto,uint8_t transport){enqueue(frame+10,1,packet->rx_ctrl.rssi,p,len,proto,transport,channel);});
+  rid::wifiFrame(frame,n-4,[&](const uint8_t *p,size_t len,uint8_t proto,uint8_t transport,const rid::FrameMeta &meta){enqueue(frame+10,1,packet->rx_ctrl.rssi,p,len,proto,transport,channel,0,meta);});
 }
 void scanEvent(void *,esp_event_base_t,int32_t,void *data) {
   auto *event=static_cast<wifi_event_sta_scan_done_t *>(data);
@@ -344,37 +349,85 @@ void restoreCaptureWifi() {
 bool clearWifiTx() {
   esp_err_t a = esp_wifi_set_vendor_ie(false, WIFI_VND_IE_TYPE_BEACON, WIFI_VND_IE_ID_0, nullptr);
   esp_err_t b = esp_wifi_set_vendor_ie(false, WIFI_VND_IE_TYPE_PROBE_RESP, WIFI_VND_IE_ID_0, nullptr);
-  bool ok = a == ESP_OK && b == ESP_OK;
+  bool ok1 = true;
+  if (txWifiId1) {
+    esp_err_t c = esp_wifi_set_vendor_ie(false, WIFI_VND_IE_TYPE_BEACON, WIFI_VND_IE_ID_1, nullptr);
+    esp_err_t d = esp_wifi_set_vendor_ie(false, WIFI_VND_IE_TYPE_PROBE_RESP, WIFI_VND_IE_ID_1, nullptr);
+    ok1 = (c == ESP_OK && d == ESP_OK);
+    if (ok1) txWifiId1 = false;
+  }
+  bool ok = a == ESP_OK && b == ESP_OK && ok1;
   if (ok) txWifi = false;
   return ok;
 }
 bool sendWifiTx() {
-  if (!txMessages.build(txConfig,txClock.at(millis()))) return false;
-  uint8_t ie[110]; txMessages.wifi(ie, wifiCounter++);
+  if (!txMessages.build(txConfig, txClock.at(millis()), txStandard)) return false;
+  const uint8_t cnt = wifiCounter++;
   if (!clearWifiTx()) return false; // This ESP-IDF requires removal before replacing an IE.
+  if (txStandard == lab::TxStandard::Gb46750) {
+    uint8_t gbIe[110];
+    if (!txMessages.wifiGb(gbIe, cnt)) return false;
+    esp_err_t a = esp_wifi_set_vendor_ie(true, WIFI_VND_IE_TYPE_BEACON, WIFI_VND_IE_ID_0, gbIe);
+    esp_err_t b = esp_wifi_set_vendor_ie(true, WIFI_VND_IE_TYPE_PROBE_RESP, WIFI_VND_IE_ID_0, gbIe);
+    txWifi = a == ESP_OK || b == ESP_OK;
+    return a == ESP_OK && b == ESP_OK;
+  }
+  uint8_t ie[110];
+  txMessages.wifi(ie, cnt, txStandard);
   esp_err_t a = esp_wifi_set_vendor_ie(true, WIFI_VND_IE_TYPE_BEACON, WIFI_VND_IE_ID_0, ie);
   esp_err_t b = esp_wifi_set_vendor_ie(true, WIFI_VND_IE_TYPE_PROBE_RESP, WIFI_VND_IE_ID_0, ie);
+  bool ok = a == ESP_OK && b == ESP_OK;
   txWifi = a == ESP_OK || b == ESP_OK;
-  return a == ESP_OK && b == ESP_OK;
+  if (ok && txStandard == lab::TxStandard::Dual) {
+    uint8_t gbIe[110];
+    const size_t gbIeLen = txMessages.wifiGb(gbIe, cnt);
+    if (!gbIeLen) return false;
+    esp_err_t c = esp_wifi_set_vendor_ie(true, WIFI_VND_IE_TYPE_BEACON, WIFI_VND_IE_ID_1, gbIe);
+    esp_err_t d = esp_wifi_set_vendor_ie(true, WIFI_VND_IE_TYPE_PROBE_RESP, WIFI_VND_IE_ID_1, gbIe);
+    txWifiId1 = (c == ESP_OK || d == ESP_OK);
+    // Also inject a standalone GB 46750 Beacon so single-IE scanners receive both standards.
+    uint8_t rawBeacon[220];
+    const size_t rawN = lab::simulatedBeaconRawIe(rawBeacon, sizeof(rawBeacon), apMac, gbIe, gbIeLen, millis() - txStarted, Channel);
+    if (rawN) esp_wifi_80211_tx(WIFI_IF_AP, rawBeacon, rawN, true);
+    ok = ok && c == ESP_OK && d == ESP_OK;
+  }
+  return ok;
 }
 bool sendBleTx() {
-  if (!txMessages.build(txConfig,txClock.at(millis()))) return false;
+  if (!txMessages.build(txConfig, txClock.at(millis()), txStandard)) return false;
   int stopped = stopBle();
   if (stopped && stopped != BLE_HS_EALREADY) return false;
-  uint8_t ad[31]; txMessages.ble(ad, blePhase, bleCounters[blePhase]++);
-  if(!bleTxConfigured){
-    ble_gap_ext_adv_params params{};
-    params.legacy_pdu=1;params.own_addr_type=BLE_OWN_ADDR_PUBLIC;
-    params.primary_phy=BLE_HCI_LE_PHY_1M;params.secondary_phy=BLE_HCI_LE_PHY_1M;
-    params.itvl_min=160;params.itvl_max=160;params.channel_map=7;params.tx_power=radioConfig.bleDbm;
-    int8_t selected=127;radioBleError=ble_gap_ext_adv_configure(0,&params,&selected,nullptr,nullptr);
-    blePowerValid=!radioBleError && selected!=127;
-    if(!blePowerValid)return false;bleActualDbm=selected;
-    bleTxConfigured=true;
+  const bool wantLegacy = (txStandard == lab::TxStandard::Astm || txStandard == lab::TxStandard::Gb42590);
+  if (bleTxConfigured && bleTxLegacyMode != wantLegacy) {
+    if (ble_gap_ext_adv_remove(0) == 0) bleTxConfigured = false;
+    else return false;
   }
-  os_mbuf *data=ble_hs_mbuf_from_flat(ad,sizeof(ad));if(!data)return false;
-  if(ble_gap_ext_adv_set_data(0,data))return false; // API consumes the mbuf.
-  if(ble_gap_ext_adv_start(0,0,0))return false;
+  if (!bleTxConfigured) {
+    ble_gap_ext_adv_params params{};
+    params.legacy_pdu = wantLegacy ? 1 : 0;
+    params.own_addr_type = BLE_OWN_ADDR_PUBLIC;
+    params.primary_phy = BLE_HCI_LE_PHY_1M; params.secondary_phy = BLE_HCI_LE_PHY_1M;
+    params.itvl_min = 160; params.itvl_max = 160; params.channel_map = 7; params.tx_power = radioConfig.bleDbm;
+    int8_t selected = 127; radioBleError = ble_gap_ext_adv_configure(0, &params, &selected, nullptr, nullptr);
+    blePowerValid = !radioBleError && selected != 127;
+    if (!blePowerValid) return false;
+    bleActualDbm = selected;
+    bleTxConfigured = true;
+    bleTxLegacyMode = wantLegacy;
+  }
+  os_mbuf *data = nullptr;
+  if (wantLegacy) {
+    uint8_t ad[31]; txMessages.ble(ad, blePhase, bleCounters[blePhase]++);
+    data = ble_hs_mbuf_from_flat(ad, sizeof(ad));
+  } else {
+    uint8_t ad[248];
+    const size_t adLen = txMessages.bleExt(ad, bleCounters[0]++, txStandard);
+    if (!adLen) return false;
+    data = ble_hs_mbuf_from_flat(ad, adLen);
+  }
+  if (!data) return false;
+  if (ble_gap_ext_adv_set_data(0, data)) return false; // API consumes the mbuf.
+  if (ble_gap_ext_adv_start(0, 0, 0)) return false;
   blePhase = (blePhase + 1) % 4;
   if (!blePhase) ++txCycles;
   return true;
@@ -394,9 +447,16 @@ bool sendSimWifi(uint32_t now) {
   lab::SimDevice d; uint16_t active = 1;
   if (!nextSimBroadcast(simConfig, simWifiCursor, elapsed, now, d, active)) { txWifi = false; return true; }
   lab::SimMessages messages; uint8_t beacon[256];
-  if (!messages.build(d, simWifiCursor.sendTakeoff(), txClock.at(now))) return false;
-  size_t n = lab::simulatedBeacon(beacon, sizeof(beacon), d, messages, uint8_t(simWifiCursor.cycles), elapsed, Channel);
-  if (!n || esp_wifi_80211_tx(WIFI_IF_AP, beacon, n, true) != ESP_OK) return false;
+  if (!messages.build(d, simWifiCursor.sendTakeoff(), txClock.at(now), simConfig.standard)) return false;
+  const uint8_t cnt = uint8_t(simWifiCursor.cycles);
+  if (simConfig.standard != lab::TxStandard::Gb46750) {
+    size_t n = lab::simulatedBeacon(beacon, sizeof(beacon), d, messages, cnt, elapsed, Channel);
+    if (!n || esp_wifi_80211_tx(WIFI_IF_AP, beacon, n, true) != ESP_OK) return false;
+  }
+  if (simConfig.standard == lab::TxStandard::Gb46750 || simConfig.standard == lab::TxStandard::Dual) {
+    size_t nGb = lab::simulatedGbBeacon(beacon, sizeof(beacon), d, messages, cnt, elapsed, Channel);
+    if (!nGb || esp_wifi_80211_tx(WIFI_IF_AP, beacon, nGb, true) != ESP_OK) return false;
+  }
   txWifi = true; simWifiCursor.sent(now, active); return true;
 }
 bool sendSimBle(uint32_t now) {
@@ -404,6 +464,10 @@ bool sendSimBle(uint32_t now) {
   const uint32_t elapsed = uint32_t(now - txStarted);
   lab::SimDevice d; uint16_t active = 1;
   if (!nextSimBroadcast(simConfig, simBleCursor, elapsed, now, d, active)) return true;
+  if (bleTxConfigured && bleTxLegacyMode) {
+    if (ble_gap_ext_adv_remove(0) == 0) bleTxConfigured = false;
+    else return false;
+  }
   if (!bleTxConfigured) {
     ble_gap_ext_adv_params params{}; params.own_addr_type = BLE_OWN_ADDR_RANDOM;
     params.primary_phy = BLE_HCI_LE_PHY_1M; params.secondary_phy = BLE_HCI_LE_PHY_1M;
@@ -412,13 +476,15 @@ bool sendSimBle(uint32_t now) {
     blePowerValid = !radioBleError && selected != 127;
     if (!blePowerValid) return false; bleActualDbm = selected;
     bleTxConfigured = true;
+    bleTxLegacyMode = false;
   }
-  lab::SimMessages messages; uint8_t ad[lab::SimMessages::AdSize];
-  if (!messages.build(d, simBleCursor.sendTakeoff(), txClock.at(now))) return false;
+  lab::SimMessages messages; uint8_t ad[lab::SimMessages::MaxExtAdSize];
+  if (!messages.build(d, simBleCursor.sendTakeoff(), txClock.at(now), simConfig.standard)) return false;
   ble_addr_t addr{}; addr.type = BLE_ADDR_RANDOM; for (size_t i = 0; i < 6; ++i) addr.val[i] = d.bleMac[5 - i];
   if (ble_gap_ext_adv_set_addr(0, &addr)) return false;
-  messages.ble(ad, uint8_t(simBleCursor.cycles));
-  os_mbuf *data = ble_hs_mbuf_from_flat(ad, sizeof(ad)); if (!data) return false;
+  const size_t adLen = messages.blePayload(ad, uint8_t(simBleCursor.cycles));
+  if (!adLen) return false;
+  os_mbuf *data = ble_hs_mbuf_from_flat(ad, adLen); if (!data) return false;
   if (ble_gap_ext_adv_set_data(0, data) || ble_gap_ext_adv_start(0, 0, 0)) return false;
   simBleCursor.sent(now, active); return true;
 }
@@ -461,18 +527,18 @@ bool startSimulation(const lab::SimConfig &config) {
   Serial.printf("SIM started count=%u seed=%08lx WiFi=%d BLE5=%d duration=%u\n",config.count,(unsigned long)config.seed,config.wifi,config.ble,config.duration);
   return true;
 }
-bool startTx(const lab::Config &config) {
+bool startTx(const lab::Config &config, lab::TxStandard std = txStandard) {
   lab::Messages built;
-  if (!built.build(config,txClock.at(millis()))) { txError = "无法编码发射参数"; return false; }
+  if (!built.build(config, txClock.at(millis()), std)) { txError = "无法编码发射参数"; return false; }
   if(!prepareTx())return false;
   txSimulation=false;
-  txConfig = config; txMessages = built; txError = "";
+  txConfig = config; txStandard = std; txMessages = built; txError = "";
   blePhase = 0; memset(bleCounters, 0, sizeof(bleCounters)); wifiCounter = 0; txCycles = 0;
   txEnabled = true;
   if (!sendWifiTx() || !sendBleTx()) { stopTx("发射启动失败，请重试"); return false; }
   txEnabled = true; txStarted = millis(); nextBle = txStarted + 240; lastWifi = txStarted;
   updateStatusLed();
-  Serial.printf("TX started single target BLE=%d WiFi=%d duration=%u\n", bleTxActive(), txWifi, txConfig.duration);
+  Serial.printf("TX started single target std=%s BLE=%d WiFi=%d duration=%u\n", lab::txStandardName(txStandard), bleTxActive(), txWifi, txConfig.duration);
   return true;
 }
 void tickTx() {
@@ -535,7 +601,8 @@ String txJson() {
     ",\"wifiCycles\":"+String(simWifiCursor.cycles)+",\"bleCycles\":"+String(simBleCursor.cycles)+
     ",\"wifiCycleMs\":"+String(simWifiCursor.lastCycleMs)+",\"bleCycleMs\":"+String(simBleCursor.lastCycleMs)+
     ",\"failures\":"+String(simFailures)+"}"+
-    ",\"error\":\"" + escape(txError) + "\",\"uasId\":\"" + escape(txConfig.uasId) +
+    ",\"error\":\"" + escape(txError) + "\",\"standard\":\"" + String(lab::txStandardName(txStandard)) +
+    "\",\"uasId\":\"" + escape(txConfig.uasId) +
     "\",\"opId\":\"" + escape(txConfig.operatorId) + "\",\"lat\":" + String(txConfig.lat,7) +
     ",\"lon\":" + String(txConfig.lon,7) + ",\"alt\":" + String(txConfig.altitude,1) +
     ",\"height\":"+String(txConfig.height,1)+",\"speed\":"+String(txConfig.speed,2)+
@@ -543,13 +610,17 @@ String txJson() {
     ",\"opLat\":" + String(txConfig.opLat,7) + ",\"opLon\":" + String(txConfig.opLon,7) +
     ",\"opAlt\":" + String(txConfig.opAltitude,1) + ",\"duration\":" + String(txConfig.duration) + "}";
 }
-bool persistTx(const lab::Config &config) {
+bool persistTx(const lab::Config &config, lab::TxStandard std) {
   Preferences prefs; if (!prefs.begin("ridlab2", false)) return false;
-  bool ok = prefs.putBytes("tx", &config, sizeof(config)) == sizeof(config);
+  bool ok = prefs.putBytes("tx", &config, sizeof(config)) == sizeof(config) &&
+            prefs.putUChar("tx_std", uint8_t(std)) == 1;
   prefs.end(); return ok;
 }
-bool readTx(lab::Config &out, String &error) {
-  out=txConfig; // Older clients can still save without erasing the new fields.
+bool readTx(lab::Config &out, lab::TxStandard &stdOut, String &error) {
+  out=txConfig; stdOut=txStandard; // Older clients can still save without erasing the new fields.
+  if (server.hasArg("standard") && !lab::parseTxStandard(server.arg("standard").c_str(), stdOut)) {
+    error = "广播协议标准无效"; return false;
+  }
   if (!server.hasArg("uasId") || !server.hasArg("opId")) { error = "请填写身份参数"; return false; }
   String uas = server.arg("uasId"), op = server.arg("opId");
   uas.trim(); op.trim();
@@ -599,7 +670,7 @@ void sendJson(int status, const String &body) {
   server.send(status, "application/json; charset=utf-8", body);
 }
 String simulationGeometry() {
-  String out=",\"centerLat\":"+String(simConfig.centerLat,7)+",\"centerLon\":"+String(simConfig.centerLon,7)+
+  String out=",\"standard\":\""+String(lab::txStandardName(simConfig.standard))+"\",\"centerLat\":"+String(simConfig.centerLat,7)+",\"centerLon\":"+String(simConfig.centerLon,7)+
     ",\"radiusM\":"+String(simConfig.radiusM)+",\"modelIndex\":"+String(simConfig.model)+",\"models\":[";
   for(unsigned i=0;i<lab::SimModelCount;++i){if(i)out+=',';out+='"';out+=lab::SimModels[i];out+='"';}
   return out+"]";
@@ -678,9 +749,19 @@ void sendObservations() {
     const uint8_t pMask = d.protocolMask ? d.protocolMask : uint8_t(1u << d.protocol);
     String protoStr;
     if (pMask & 2u) protoStr += "GB 46750-2025";
-    if (pMask & 1u) { if (protoStr.length()) protoStr += " + "; protoStr += "ASTM"; }
-    if (pMask & 4u) { if (protoStr.length()) protoStr += " + "; protoStr += "DJI DroneID"; }
-    if (!protoStr.length()) protoStr = "ASTM";
+    if (pMask & 1u) {
+      if (protoStr.length()) protoStr += " + ";
+      if (d.astmVersionMask == 2u) protoStr += "GB 42590-2023 (0xF1)";
+      else if (d.astmVersionMask == 4u) protoStr += "ASTM F3411-22a (0xF2)";
+      else if (d.astmVersionMask == 1u) protoStr += "ASTM F3411-19 (0xF0)";
+      else if ((d.astmVersionMask & 6u) == 6u) protoStr += "ASTM F3411-22a + GB 42590";
+      else protoStr += "ASTM F3411";
+    }
+    if (pMask & 4u) {
+      if (protoStr.length()) protoStr += " + ";
+      protoStr += d.djiVersion ? (String("DJI DroneID v") + String(d.djiVersion)) : String("DJI DroneID");
+    }
+    if (!protoStr.length()) protoStr = "ASTM F3411";
     const uint8_t tMask = d.transportMask ? d.transportMask : uint8_t(1u << d.transport);
     String trStr;
     const char *trNames[5] = {"BLE Legacy", "BLE 5", "Wi-Fi Beacon", "Wi-Fi NAN", "DJI Wi-Fi IE"};
@@ -690,16 +771,49 @@ void sendObservations() {
     if (!trStr.length()) trStr = srcStr;
     const bool hasGb = (pMask & 2u) != 0;
     const String keyId = d.uasId[0] ? String(d.uasId) : (hasGb && d.cn.uin[0] ? String(d.cn.uin) : String(mac));
+    char ouiStr[12]{}, gbFlagsStr[12]{}, djiStateStr[8]{};
+    if (d.hasOui) snprintf(ouiStr, sizeof(ouiStr), "%02X:%02X:%02X", d.oui[0], d.oui[1], d.oui[2]);
+    if (hasGb) snprintf(gbFlagsStr, sizeof(gbFlagsStr), "%02X %02X %02X", d.gbFlags[0], d.gbFlags[1], d.gbFlags[2]);
+    if (d.djiVersion) snprintf(djiStateStr, sizeof(djiStateStr), "0x%04X", d.djiStateInfo);
+    double pktHz = 0.0;
+    if (d.packets >= 2 && d.firstSeen && uint32_t(now - d.lastSeen) <= 5000) {
+      const uint32_t spanMs = uint32_t(d.lastSeen - d.firstSeen);
+      const uint32_t winMs = spanMs >= 200 ? spanMs : uint32_t(now - d.firstSeen);
+      if (winMs >= 100) pktHz = double(d.packets - 1) * 1000.0 / double(winMs);
+    }
+    static const char hexDigits[] = "0123456789ABCDEF";
+    String authHex, rawHex;
+    if (d.authPreviewLen) {
+      authHex.reserve(d.authPreviewLen * 2);
+      for (uint8_t b = 0; b < d.authPreviewLen; ++b) {
+        authHex += hexDigits[d.authPreview[b] >> 4];
+        authHex += hexDigits[d.authPreview[b] & 15];
+      }
+    }
+    if (d.lastRawLen) {
+      rawHex.reserve(d.lastRawLen * 2);
+      for (uint8_t b = 0; b < d.lastRawLen; ++b) {
+        rawHex += hexDigits[d.lastRaw[b] >> 4];
+        rawHex += hexDigits[d.lastRaw[b] & 15];
+      }
+    }
+    const uint64_t wireMs = (hasGb && d.cn.timestamp_ms) ? d.cn.timestamp_ms : (d.hasDjiTimestamp ? d.djiTimestampMs : 0ULL);
     if (i) body += ',';
     body += "{\"id\":\"" + escape(keyId) + "\",\"address\":\"" + String(mac) + "\",\"source\":\"" + String(srcStr) +
       "\",\"sourceMask\":" + String(sMask) + ",\"protocol\":\"" + protoStr + "\",\"transport\":\"" + trStr +
-      "\",\"rxChannel\":"+String(d.wifiChannel ? d.wifiChannel : d.channel)+",\"phy\":"+String(d.blePhy ? d.blePhy : d.phy)+
+      "\",\"astmVersionMask\":" + String(d.astmVersionMask) +
+      ",\"oui\":\"" + String(ouiStr) + "\",\"ssid\":\"" + escape(d.ssid) + "\"" +
+      ",\"msgCounter\":" + (d.hasCounter ? String(d.lastCounter) : "null") +
+      ",\"counterGaps\":" + String(d.counterGaps) + ",\"pktRateHz\":" + String(pktHz, 2) +
+      ",\"rxChannel\":"+String(d.wifiChannel ? d.wifiChannel : d.channel)+",\"phy\":"+String(d.blePhy ? d.blePhy : d.phy)+
       ",\"bleRssi\":"+((sMask&1u)?String(d.bleRssi):"null")+",\"wifiRssi\":"+((sMask&2u)?String(d.wifiRssi):"null")+
       ",\"blePackets\":"+String(d.blePackets)+",\"wifiPackets\":"+String(d.wifiPackets)+
       ",\"bleAddress\":\""+String(bleMacStr)+"\",\"wifiAddress\":\""+String(wifiMacStr)+"\""+
       ",\"wifiChannel\":"+((sMask&2u)?String(d.wifiChannel):"null")+",\"blePhy\":"+((sMask&1u)?String(d.blePhy):"null")+
       ",\"coordSystem\":\""+(hasGb?(d.cn.coord_system==0?"WGS-84":d.cn.coord_system==1?"CGCS2000":"未知"):"WGS-84")+
       "\",\"registration\":\""+escape(hasGb?d.cn.uin:"")+"\",\"uasId\":\"" + escape(d.uasId) + "\",\"idType\":" + String(d.idType) +
+      ",\"secondaryId\":\"" + escape(d.secondaryId) + "\",\"secondaryIdType\":" + String(d.secondaryIdType) +
+      ",\"operatorIdType\":" + (d.operatorIdReceived ? String(d.operatorIdType) : "null") +
       ",\"model\":\"" + escape(model) + "\",\"modelSource\":\"" + identity.source +
       "\",\"modelEditable\":" + "false" +
       ",\"modelCatalogVersion\":\""+rid::ModelCatalogVersion+"\",\"modelCatalogReference\":\""+(identity.catalog?identity.catalog->reference:"")+"\",\"modelCatalogPrefix\":\""+(identity.catalog?identity.catalog->prefix:"")+"\",\"modelVariant\":\""+(identity.catalog?identity.catalog->variant:"")+"\",\"modelCatalogName\":\""+(identity.catalog?identity.catalog->model:"")+"\",\"modelCandidates\":\""+(identity.catalog?identity.catalog->candidates:"")+"\",\"modelConflict\":"+(identity.conflict?"true":"false")+
@@ -728,15 +842,44 @@ void sendObservations() {
       ",\"homeCoordSystem\":\"" + (d.homePosition.coordSystem==0?"WGS-84":d.homePosition.coordSystem==1?"CGCS2000":"未知") + "\"" +
       ",\"operatorLocationType\":"+(d.systemReceived?(hasGb?(int(d.cn.gcs_pos_type)<=1?String(int(d.cn.gcs_pos_type)):String("null")):String(d.operatorLocationType)):"null")+
       ",\"gcsAltitude\":"+(hasGb && d.hasGcsAltitude?String(d.cn.gcs_alt,1):"null")+
+      ",\"operatorAltitude\":"+(d.hasOperatorAltitude?String(d.operatorAltitude,1):"null")+
       ",\"speed\":"+(d.hasSpeed?String(d.speed,2):"null")+
       ",\"heading\":"+(d.hasHeading?String(d.heading,1):"null")+
       ",\"verticalSpeed\":"+(d.hasVerticalSpeed?String(d.verticalSpeed,2):"null")+
       ",\"relativeAltitude\":"+(d.hasRelativeAltitude?String(d.relativeAltitude,1):"null")+
+      ",\"heightRef\":"+(d.hasHeightField?String(d.heightRef):"null")+
+      ",\"rawHeight\":"+(d.hasHeightField?String(d.rawHeight,1):"null")+
       ",\"pressureAltitude\":"+(d.hasPressureAltitude?String(d.pressureAltitude,1):"null")+
+      ",\"horizAcc\":"+(d.accuracyReceived?String(d.horizAcc):"null")+
+      ",\"vertAcc\":"+(d.accuracyReceived?String(d.vertAcc):"null")+
+      ",\"baroAcc\":"+(d.accuracyReceived?String(d.baroAcc):"null")+
+      ",\"speedAcc\":"+(d.accuracyReceived?String(d.speedAcc):"null")+
+      ",\"timeAcc\":"+(d.accuracyReceived?String(d.timeAcc):"null")+
+      ",\"locTimestampS\":"+(d.hasLocTimestamp?String(d.locTimestampS,1):"null")+
+      ",\"systemTimestamp\":"+(d.hasSystemTimestamp?String(d.systemTimestamp):"null")+
+      ",\"areaCount\":"+((d.systemReceived && (d.areaCount || d.areaRadius))?String(d.areaCount):"null")+
+      ",\"areaRadius\":"+((d.systemReceived && (d.areaCount || d.areaRadius))?String(d.areaRadius):"null")+
+      ",\"areaCeiling\":"+(d.hasAreaCeiling?String(d.areaCeiling,1):"null")+
+      ",\"areaFloor\":"+(d.hasAreaFloor?String(d.areaFloor,1):"null")+
+      ",\"classificationType\":"+String(d.classificationType)+
+      ",\"categoryCode\":"+String(d.categoryCode)+
+      ",\"classCode\":"+String(d.classCode)+
+      ",\"authReceived\":"+(d.authReceived?"true":"false")+
+      ",\"authType\":"+(d.authReceived?String(d.authType):"null")+
+      ",\"authPageCount\":"+(d.authPage0Received?String(d.authPageCount):"null")+
+      ",\"authPagesMask\":"+String(d.authPagesMask)+
+      ",\"authLength\":"+(d.authPage0Received?String(d.authLength):"null")+
+      ",\"authTimestamp\":"+(d.authPage0Received?String(d.authTimestamp):"null")+
+      ",\"authHex\":\""+authHex+"\""+
+      ",\"gbFlagsHex\":\""+String(gbFlagsStr)+"\""+
+      ",\"djiVersion\":"+(d.djiVersion?String(d.djiVersion):"null")+
+      ",\"djiStateHex\":\""+String(djiStateStr)+"\""+
+      ",\"lastRawTotal\":"+String(d.lastRawTotal)+
+      ",\"lastRawHex\":\""+rawHex+"\""+
       ",\"cnPackets\":"+String(d.cnPackets)+",\"cnVersion\":"+(hasGb?String(d.cnVersion):"null")+
       ",\"flightStatus\":"+String(d.flightStatus)+
       ",\"droneClass\":"+(hasGb?String(int(d.cn.drone_class)):"null")+
-      ",\"timestampMs\":"+(hasGb?String((unsigned long long)d.cn.timestamp_ms):"null")+"}";
+      ",\"timestampMs\":"+(wireMs?String((unsigned long long)wireMs):"null")+"}";
     if(body.length()>=4096){server.sendContent(body);body="";delay(1);}
   }
   body += "],\"receiver\":{\"region\":\"CN\",\"standard\":\"GB 46750-2025\",\"wifi24\":true,\"wifi58\":false,\"ble5\":true,\"brandAllowlist\":false},\"diagnostics\":";body+=captureSummary();body+=",\"tx\":"; body += txJson(); body += '}';
@@ -745,7 +888,7 @@ void sendObservations() {
 void sendDiagnostics() {
   lastHttpAt=millis();server.client().setNoDelay(true);server.sendHeader("Cache-Control","no-store");
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);server.send(200,"application/json; charset=utf-8","");
-  server.sendContent(String("{\"version\":\"2.28\",\"capture\":")+captureSummary()+
+  server.sendContent(String("{\"version\":\"2.29\",\"capture\":")+captureSummary()+
     ",\"bleReports\":"+String(bleReports.load())+",\"bleExtendedReports\":"+String(bleExtendedReports.load())+
     ",\"wifiReports\":"+String(wifiReports.load())+",\"bleScanError\":"+String(bleScanError)+
     ",\"wifiScanError\":"+String(wifiScanError)+",\"fragmentDiscards\":"+String(fragments.discarded)+",\"fragmentTruncations\":"+String(fragments.truncated)+
@@ -785,7 +928,7 @@ void onPost(const char *path, WebServer::THandlerFunction handler) {
 }
 void configureWeb() {
   server.on("/api/health",HTTP_GET,[](){
-    sendJson(200,String("{\"version\":\"2.28\",\"uptimeMs\":")+String(millis())+
+    sendJson(200,String("{\"version\":\"2.29\",\"uptimeMs\":")+String(millis())+
       ",\"heap\":"+String(ESP.getFreeHeap())+",\"minHeap\":"+String(ESP.getMinFreeHeap())+
       ",\"largestBlock\":"+String(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT))+
       ",\"localOnlyDhcp\":"+(localOnlyDhcp?"true":"false")+",\"apDisconnects\":"+String(apDisconnects)+"}");
@@ -857,6 +1000,7 @@ void configureWeb() {
        !lab::number(server.arg("lon").c_str(),-180,180,lon) ||
        !lab::number(server.arg("count").c_str(),1,200,count) || count!=floor(count) || !lab::validSimCount(uint16_t(count)) ||
        (server.hasArg("radiusM") && (!lab::number(server.arg("radiusM").c_str(),lab::SimMinRadiusM,lab::SimMaxRadiusM,rad) || rad!=floor(rad) || !lab::validSimRadius(uint32_t(rad)))) ||
+       (server.hasArg("standard") && !lab::parseTxStandard(server.arg("standard").c_str(), next.standard)) ||
        !lab::number(server.arg("model").c_str(),-1,lab::SimModelCount-1,model) || model!=floor(model)){
       sendJson(400,"{\"error\":\"请填写有效的中心坐标，数量支持 1/10/20/50/100/200，半径支持 100 m–50 km\"}");return;
     }
@@ -880,6 +1024,7 @@ void configureWeb() {
     }
     const String transport=server.arg("transport");
     if(transport!="both" && transport!="wifi" && transport!="ble"){sendJson(400,"{\"error\":\"请选择有效的发射方式\"}");return;}
+    if(server.hasArg("standard") && !lab::parseTxStandard(server.arg("standard").c_str(),next.standard)){sendJson(400,"{\"error\":\"广播协议标准无效\"}");return;}
     next.duration=uint16_t(duration);next.wifi=transport!="ble";next.ble=transport!="wifi";
     String error;if(!syncBrowserClock(error)){sendJson(400,"{\"error\":\""+escape(error)+"\"}");return;}
     bool ok=startSimulation(next);if(ok)sendObservations();else sendJson(503,"{\"error\":\""+escape(txError)+"\"}");
@@ -895,20 +1040,20 @@ void configureWeb() {
     updateStatusLed(true);sendObservations();
   });
   onPost("/api/tx/start", []() {
-    lab::Config next; String error;
-    if (!readTx(next, error)) { sendJson(400, "{\"error\":\"" + escape(error) + "\"}"); return; }
+    lab::Config next; lab::TxStandard nextStd = txStandard; String error;
+    if (!readTx(next, nextStd, error)) { sendJson(400, "{\"error\":\"" + escape(error) + "\"}"); return; }
     if (!syncBrowserClock(error)) { sendJson(400, "{\"error\":\"" + escape(error) + "\"}"); return; }
-    if (!persistTx(next)) { sendJson(500, "{\"error\":\"参数保存失败\"}"); return; }
-    bool ok = startTx(next);
+    if (!persistTx(next, nextStd)) { sendJson(500, "{\"error\":\"参数保存失败\"}"); return; }
+    bool ok = startTx(next, nextStd);
     if (!ok) { sendJson(503, "{\"error\":\"" + escape(txError) + "\"}"); return; }
     sendObservations();
   });
   onPost("/api/tx/save", []() {
     if (txEnabled) { sendJson(409, "{\"error\":\"发射中请使用应用参数，或先停止发射\"}"); return; }
-    lab::Config next; String error;
-    if (!readTx(next, error)) { sendJson(400, "{\"error\":\"" + escape(error) + "\"}"); return; }
-    if (!persistTx(next)) { sendJson(500, "{\"error\":\"参数保存失败\"}"); return; }
-    txConfig = next; sendObservations();
+    lab::Config next; lab::TxStandard nextStd = txStandard; String error;
+    if (!readTx(next, nextStd, error)) { sendJson(400, "{\"error\":\"" + escape(error) + "\"}"); return; }
+    if (!persistTx(next, nextStd)) { sendJson(500, "{\"error\":\"参数保存失败\"}"); return; }
+    txConfig = next; txStandard = nextStd; sendObservations();
   });
   onPost("/api/tx/stop", []() {
     stopTx();
@@ -1102,7 +1247,7 @@ void probe(void *) {
 
 void setup() {
   Serial.begin(115200);initializeStatusLed();delay(600);
-  Serial.printf("\nRID Workbench 2.28 | flash=%u psram=%u reset=%d\n", ESP.getFlashChipSize(), ESP.getPsramSize(), int(esp_reset_reason()));
+  Serial.printf("\nRID Workbench 2.29 | flash=%u psram=%u reset=%d\n", ESP.getFlashChipSize(), ESP.getPsramSize(), int(esp_reset_reason()));
   pinMode(0, INPUT_PULLUP);
   rxQueue = xQueueCreate(48, sizeof(rid::Frame));
   if (!rxQueue) { Serial.println("FATAL: receive queue allocation failed"); return; }
@@ -1122,6 +1267,8 @@ void setup() {
     uint8_t savedTx[sizeof(lab::Config)];const size_t txSize=prefs.getBytesLength("tx");
     if(txSize && txSize<=sizeof(savedTx) && prefs.getBytes("tx",savedTx,txSize)==txSize)
       lab::restoreConfig(savedTx,txSize,txConfig);
+    const uint8_t savedStd=prefs.getUChar("tx_std",0);
+    if(savedStd<=3)txStandard=static_cast<lab::TxStandard>(savedStd);
     prefs.end();
   }
   WiFi.mode(WIFI_AP_STA);
@@ -1203,7 +1350,7 @@ void loop() {
       txEnabled, bleTxActive(), txWifi, (unsigned long)bleReports.load(), (unsigned long)wifiReports.load(), (unsigned long)bleExtendedReports.load(), (unsigned long)bleCodedReports.load(), (unsigned long)sweeps, wifiScanError, (unsigned long)wifiChannelMask.load());
     if (c == 'i') Serial.printf("SIM mode=%d wifiDevices=%u bleDevices=%u wifiFrames=%lu bleSlots=%lu wifiCycles=%lu bleCycles=%lu wifiCycleMs=%lu bleCycleMs=%lu failures=%lu\n",
       txSimulation,simWifiCursor.unique,simBleCursor.unique,(unsigned long)simWifiCursor.slots,(unsigned long)simBleCursor.slots,(unsigned long)simWifiCursor.cycles,(unsigned long)simBleCursor.cycles,(unsigned long)simWifiCursor.lastCycleMs,(unsigned long)simBleCursor.lastCycleMs,(unsigned long)simFailures);
-    if(c=='i')Serial.println(String("VERSION 2.28 catalog=")+rid::ModelCatalogVersion+" prefixes="+String(sizeof(rid::SerialModels)/sizeof(rid::SerialModels[0])));
+    if(c=='i')Serial.println(String("VERSION 2.29 catalog=")+rid::ModelCatalogVersion+" prefixes="+String(sizeof(rid::SerialModels)/sizeof(rid::SerialModels[0])));
     if(c=='i')Serial.println(String("RECEPTION ")+receptionProgress());
     if(c=='i')Serial.println(String("RADIO " )+radioSettingsJson());
     if(c=='i')Serial.printf("LED pin=%u mode=%s on=%d periodMs=2000\n",statusLedPin,lab::ledModeName(statusLed.mode),appliedLed.r || appliedLed.g);

@@ -373,4 +373,127 @@ static void rxMergeAndDjiTests() {
   assert(foundMerged);
   std::puts("PASS rx_merge_dji: Wi-Fi+BLE dedup, orphan coalescing, channel expiry, and DJI DroneID v2 home point");
 }
-int main(){timeTests();configTests();singleTests();fleetTests();realismTests();rxMergeAndDjiTests();}
+static void protocolDepthTests() {
+  lab::BroadcastClock clock;
+  assert(clock.sync(1793725200000ULL, 1000)); // 2026-11-03T17:00:00.000Z
+  const auto tNow = clock.at(12500);
+  assert(tNow.valid() && tNow.unixMs == 1793725211500ULL);
+
+  // 1) Multi-standard TX (Astm 0xF2, Gb42590 0xF1, Gb46750 0xFF, Dual) round-tripped through rx_transport + rid::Table
+  lab::SimConfig sc; sc.count = 1; sc.seed = 0x22901234u;
+  lab::SimDevice sd; assert(lab::simulatedDevice(sc, 0, 15000, sd));
+
+  // 1a) GB 42590-2023 (0xF1) via Wi-Fi Beacon
+  {
+    lab::SimMessages sm; assert(sm.build(sd, false, tNow, lab::TxStandard::Gb42590));
+    uint8_t beacon[256]{};
+    const size_t n = lab::simulatedBeacon(beacon, sizeof(beacon), sd, sm, 10, 15000, 6);
+    assert(n > 60);
+    rid::Table tab;
+    int cnt = 0;
+    rid::wifiFrame(beacon, n, [&](const uint8_t *p, size_t len, uint8_t proto, uint8_t tr, const rid::FrameMeta &meta) {
+      ++cnt;
+      assert(proto == 0 && tr == 2 && meta.hasCounter && meta.counter == 10);
+      assert(strcmp(meta.ssid, "RID-SIMULATED") == 0);
+      assert(meta.oui[0] == 0xFA && meta.oui[1] == 0x0B && meta.oui[2] == 0xBC);
+      rid::Frame f{}; memcpy(f.mac, sd.wifiMac, 6); f.source = 1; f.protocol = proto; f.transport = tr;
+      f.channel = 6; f.rssi = -55; f.received = 15000; f.length = uint16_t(len);
+      f.hasCounter = meta.hasCounter; f.counter = meta.counter;
+      memcpy(f.oui, meta.oui, 3); memcpy(f.ssid, meta.ssid, sizeof(f.ssid));
+      memcpy(f.payload, p, len);
+      assert(tab.accept(f));
+    });
+    assert(cnt == 1 && tab.count == 1);
+    assert(tab.devices[0].astmVersionMask == 2u); // 0xF1 (GB 42590-2023)
+    assert(strcmp(tab.devices[0].ssid, "RID-SIMULATED") == 0);
+    assert(tab.devices[0].lastRawLen == 64 && tab.devices[0].lastRawTotal == 128);
+  }
+
+  // 1b) Dual Standard (ASTM 0xF2 + GB 46750-2025 0xFF) via BLE 5 Extended Adv + Wi-Fi Beacon
+  {
+    lab::SimMessages sm; assert(sm.build(sd, false, tNow, lab::TxStandard::Dual));
+    uint8_t bleAd[lab::SimMessages::MaxExtAdSize]{};
+    const size_t adLen = sm.blePayload(bleAd, 7);
+    assert(adLen > 180 && adLen <= lab::SimMessages::MaxExtAdSize);
+    rid::Table tab;
+    int bleEmits = 0;
+    rid::advertising(bleAd, adLen, [&](const uint8_t *p, size_t len, uint8_t proto, const rid::FrameMeta &meta) {
+      ++bleEmits;
+      rid::Frame f{}; memcpy(f.mac, sd.bleMac, 6); f.source = 0; f.protocol = proto; f.transport = 1;
+      f.phy = 1; f.rssi = -60; f.received = 20000; f.length = uint16_t(len);
+      f.hasCounter = meta.hasCounter; f.counter = meta.counter;
+      memcpy(f.oui, meta.oui, 3); memcpy(f.payload, p, len);
+      assert(tab.accept(f));
+    });
+    assert(bleEmits == 2 && tab.count == 1); // Both ASTM 0xF2 and GB 46750 0xFF merged into 1 aircraft!
+    assert((tab.devices[0].protocolMask & 3u) == 3u);
+    assert((tab.devices[0].astmVersionMask & 4u) != 0); // 0xF2
+    assert(tab.devices[0].cnPackets == 1 && tab.devices[0].cn.timestamp_ms == tNow.unixMs);
+    assert(tab.devices[0].accuracyReceived && tab.devices[0].horizAcc == 10 && tab.devices[0].vertAcc == 5);
+    assert(tab.devices[0].gbFlags[0] == 0xFF); // 0xFF when op_category optional bit set
+
+    // Also feed Wi-Fi GB 46750 beacon with counter=10, then counter=13 -> counterGaps == 2 (not affected by BLE counter=7!)
+    uint8_t gbBeacon[256]{};
+    for (uint8_t c : {uint8_t(10), uint8_t(13)}) {
+      const size_t gn = lab::simulatedGbBeacon(gbBeacon, sizeof(gbBeacon), sd, sm, c, 21000, 6);
+      assert(gn > 60);
+      rid::wifiFrame(gbBeacon, gn, [&](const uint8_t *p, size_t len, uint8_t proto, uint8_t tr, const rid::FrameMeta &meta) {
+        assert(proto == 1 && tr == 2 && meta.hasCounter && meta.counter == c);
+        rid::Frame f{}; memcpy(f.mac, sd.wifiMac, 6); f.source = 1; f.protocol = proto; f.transport = tr;
+        f.channel = 6; f.rssi = -52; f.received = 21000 + c * 100u; f.length = uint16_t(len);
+        f.hasCounter = meta.hasCounter; f.counter = meta.counter;
+        memcpy(f.oui, meta.oui, 3); memcpy(f.ssid, meta.ssid, sizeof(f.ssid));
+        memcpy(f.payload, p, len);
+        assert(tab.accept(f));
+      });
+    }
+    assert(tab.count == 1 && tab.devices[0].sourceMask == 3u && tab.devices[0].counterGaps == 2u);
+  }
+
+  // 2) Dual-Slot Basic ID + Auth (Type 2) + Full System Area/Classification/OpAlt + AGL Height
+  {
+    rid::Table tab;
+    const uint8_t mac[6] = {0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC};
+    auto sendMsg = [&](const uint8_t msg[25], uint32_t ts, uint8_t cnt) {
+      rid::Frame f{}; memcpy(f.mac, mac, 6); f.source = 0; f.protocol = 0; f.transport = 0;
+      f.rssi = -62; f.received = ts; f.length = 25; f.hasCounter = true; f.counter = cnt;
+      memcpy(f.payload, msg, 25);
+      assert(tab.accept(f));
+    };
+    ODID_BasicID_data b1{}, b2{}; odid_initBasicIDData(&b1); odid_initBasicIDData(&b2);
+    b1.IDType = ODID_IDTYPE_SERIAL_NUMBER; b1.UAType = ODID_UATYPE_HELICOPTER_OR_MULTIROTOR; strcpy(b1.UASID, "1581F9DE24A7K3M9Q1B0");
+    b2.IDType = ODID_IDTYPE_CAA_REGISTRATION_ID; b2.UAType = ODID_UATYPE_HELICOPTER_OR_MULTIROTOR; strcpy(b2.UASID, "CAAC-2026-8899");
+    uint8_t m1[25]{}, m2[25]{};
+    assert(encodeBasicIDMessage(reinterpret_cast<ODID_BasicID_encoded *>(m1), &b1) == ODID_SUCCESS);
+    assert(encodeBasicIDMessage(reinterpret_cast<ODID_BasicID_encoded *>(m2), &b2) == ODID_SUCCESS);
+    sendMsg(m1, 1000, 1);
+    sendMsg(m2, 1200, 1);
+    assert(tab.count == 1);
+    assert(strcmp(tab.devices[0].uasId, "1581F9DE24A7K3M9Q1B0") == 0 && tab.devices[0].idType == 1);
+    assert(strcmp(tab.devices[0].secondaryId, "CAAC-2026-8899") == 0 && tab.devices[0].secondaryIdType == 2);
+
+    ODID_Auth_data a0{}; odid_initAuthData(&a0);
+    a0.DataPage = 0; a0.AuthType = ODID_AUTH_MESSAGE_SET_SIGNATURE; a0.LastPageIndex = 1; a0.Length = 32; a0.Timestamp = 247000500;
+    for (int i = 0; i < 17; ++i) a0.AuthData[i] = uint8_t(0xA0 + i);
+    uint8_t ma0[25]{}; assert(encodeAuthMessage(reinterpret_cast<ODID_Auth_encoded *>(ma0), &a0) == ODID_SUCCESS);
+    sendMsg(ma0, 1400, 1);
+    assert(tab.devices[0].authReceived && tab.devices[0].authPage0Received);
+    assert(tab.devices[0].authType == 3 && tab.devices[0].authPageCount == 2 && tab.devices[0].authLength == 32);
+    assert(tab.devices[0].authTimestamp == 247000500 && tab.devices[0].authPreview[0] == 0xA0);
+
+    ODID_System_data sys{}; odid_initSystemData(&sys);
+    sys.OperatorLocationType = ODID_OPERATOR_LOCATION_TYPE_LIVE_GNSS;
+    sys.ClassificationType = ODID_CLASSIFICATION_TYPE_EU;
+    sys.OperatorLatitude = 31.23; sys.OperatorLongitude = 121.47; sys.OperatorAltitudeGeo = 24.5f;
+    sys.AreaCount = 5; sys.AreaRadius = 200; sys.AreaCeiling = 120.0f; sys.AreaFloor = 10.0f;
+    sys.CategoryEU = ODID_CATEGORY_EU_SPECIFIC; sys.ClassEU = ODID_CLASS_EU_CLASS_2; sys.Timestamp = 247000555;
+    uint8_t ms[25]{}; assert(encodeSystemMessage(reinterpret_cast<ODID_System_encoded *>(ms), &sys) == ODID_SUCCESS);
+    sendMsg(ms, 1600, 1);
+    assert(tab.devices[0].hasOperatorAltitude && fabs(tab.devices[0].operatorAltitude - 24.5f) < 0.6f);
+    assert(tab.devices[0].areaCount == 5 && tab.devices[0].areaRadius == 200);
+    assert(tab.devices[0].classificationType == 1 && tab.devices[0].categoryCode == 2 && tab.devices[0].classCode == 3);
+    assert(tab.devices[0].hasSystemTimestamp && tab.devices[0].systemTimestamp == 247000555);
+  }
+  std::puts("PASS protocol_depth: F3411-22a/GB42590/GB46750/Dual TX+RX, dual Basic ID, Auth Type 2, System area/cls, counter gaps & raw HEX");
+}
+int main(){timeTests();configTests();singleTests();fleetTests();realismTests();rxMergeAndDjiTests();protocolDepthTests();}

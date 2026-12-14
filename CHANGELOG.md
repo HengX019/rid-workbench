@@ -2,6 +2,30 @@
 
 本文件记录公开仓库的版本变化。设备本地构建与公开源码的差异会单独说明；自动化检查通过不等于外部接收器兼容性已经验证。
 
+## 2.29 — 2026-12-14
+
+### 全协议栈深度升级：四标准可选广播（ASTM F3411-22a / GB 42590 / GB 46750 / 双发）与接收端协议深度透视
+
+- **多标准发射协议栈（单目标 + 200 台模拟通用）**：
+  - `tx_codec.h`、`simulation.h`、`workbench.cpp` 与 `page.h` 新增 4 种可选广播标准，默认保持 `ASTM F3411-22a (0xF2)` 确保消费级软件（如「嗖嗖fly」）开箱即用：
+    1. `ASTM F3411-22a (0xF2)`（默认）：标准 Message Pack / BLE 4 轮播。
+    2. `旧国标 GB 42590-2023 (0xF1)`：`ProtoVersion = 1` 封装与单条报文。
+    3. `新国标 GB 46750-2025 (0xFF V1.0)`：基于 `CN46750_RID_Encode()` 生成 21 项位图报文（含 SN、8 位实名登记号尾段、运行分类、机型等级、CGCS2000 坐标、飞手/起飞点位置与海拔、相对高度、垂直速度、四项精度编码与 6 字节 Unix ms UTC 时间戳；单目标/模拟 BLE 自动切换 BLE 5 扩展广播）。
+    4. `双标准同发（ASTM + 新国标 GB 46750）`：Wi-Fi 同时发送独立 ASTM Beacon 与 GB 46750 Beacon（兼容单 IE 扫描器），BLE 5 扩展广播同帧封装双 AD 结构（`216 B <= 251 B`），同时满足消费级软件与纯国标政企侦测器。
+  - 放宽 `CN46750_RID_Encode()` 允许未登记飞机 `uin` 为空（按 GB 46750-2025 §5.2.4 表 3 填充 8 字节 `0x00`），同时保持 `sizeof(lab::Config) == 112` 与既有 NVS 配置 100% 兼容。
+- **接收端全协议深度解析与「协议深度透视（Protocol Inspector）」面板**：
+  - 精确区分并标注线缆协议子版本：`ASTM F3411-19 (0xF0)`、`GB 42590-2023 (0xF1)`、`ASTM F3411-22a (0xF2)`、`GB 46750-2025`、`DJI DroneID v1/v2`。
+  - **双槽 Basic ID 保留**：不再丢弃第二条 Basic ID，同时保留主序列号（SN）与副身份（CAA 实名登记号 / UTM UUID / 会话 ID），并支持 BLE 4 传统广播跨帧同 MAC 合并。
+  - **完整解码鉴权与扩展字段**：新增 `Auth (Type 2)` 多页接收掩码/类型/长度/时间戳/16 字节签名 HEX 摘要；完整提取 5 项精度等级（水平/垂直/气压/速度/时间）、气压高（`AltitudeBaro`）、高度基准（`Over Takeoff` vs `Over Ground / AGL`）、飞手/控站海拔、System 群体区域（数量/半径/顶底高）与运行分类（EU / 国标），以及 Location / System / GB 46750 / DJI 内嵌时间戳。
+  - **外层封装指标与原始 HEX 抓包**：提取并展示 Vendor `OUI`、Wi-Fi Beacon `SSID`、`Message Counter`、分链路/分协议独立计算的丢帧估算（避免 Wi-Fi+BLE 混收误报丢帧）、实时包率（`Hz`）、GB 46750 3 字节位图以及最新 64 字节原始负载 HEX。
+
+### 验证
+
+- `sh tests/run_telemetry.sh` 7 项全部通过（新增 `protocol_depth` 闭环覆盖 4 种发射标准、双槽 Basic ID、Auth Type 2、System 区域/分类、分链路丢帧计数与原始 HEX）。
+- `node --test tests/map_gestures.test.cjs` 9 项通过；`node tests/telemetry_ui.test.cjs` Chrome 桌面与移动端通过（验证 `#txStandard` / `#simStandard` 切换及 `.proto-inspector` 展开零报错、零横向溢出）。
+
+详见 [2.29 发布说明](docs/releases/2.29.md)。
+
 ## 2.28 — 2026-12-14
 
 ### 200 台模拟规模、自定义分布半径（100 m–50 km）与“嗖嗖fly”大陆机型 100% 识别兼容

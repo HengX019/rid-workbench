@@ -51,6 +51,7 @@ struct SimConfig {
   double centerLat = 31.2300, centerLon = 121.4700;
   int8_t model = -1; // -1 = balanced, seed-shuffled model labels
   bool wifi = true, ble = true;
+  TxStandard standard = TxStandard::Astm;
 };
 inline bool valid(const SimConfig &c) {
   return c.seed && c.duration >= 30 && c.duration <= 600 && (c.wifi || c.ble) &&
@@ -564,10 +565,14 @@ inline bool simulatedDevice(uint32_t seed,uint16_t index,uint32_t elapsed,SimDev
   SimConfig c;c.seed=seed;return simulatedDevice(c,index,elapsed,d);
 }
 struct SimMessages {
-  static constexpr size_t Count=5, PackSize=3+Count*25, AdSize=6+PackSize, IeSize=7+PackSize;
+  static constexpr size_t Count=5, PackSize=3+Count*25, AdSize=6+PackSize, IeSize=7+PackSize, MaxExtAdSize=248;
   uint8_t data[Count][25]{};
-  bool build(const SimDevice &d, bool takeoff, const TelemetryTime &time = {}) {
-    Messages base;if (!base.build(d.flight,time)) return false;
+  uint8_t gbData[96]{};
+  size_t gbLen = 0;
+  TxStandard std = TxStandard::Astm;
+  bool build(const SimDevice &d, bool takeoff, const TelemetryTime &time = {}, TxStandard standard = TxStandard::Astm) {
+    std = standard;
+    Messages base;if (!base.build(d.flight,time,TxStandard::Astm)) return false;
     memcpy(data,base.data,sizeof(base.data));
     ODID_System_data system;odid_initSystemData(&system);
     system.OperatorLocationType=takeoff?ODID_OPERATOR_LOCATION_TYPE_TAKEOFF:ODID_OPERATOR_LOCATION_TYPE_FIXED;
@@ -577,26 +582,58 @@ struct SimMessages {
     system.Timestamp=time.valid()?time.since2019:0;
     ODID_SelfID_data self;odid_initSelfIDData(&self);
     snprintf(self.Desc,sizeof(self.Desc),"SIM|%s",d.model);
-    return encodeSystemMessage(reinterpret_cast<ODID_System_encoded *>(data[2]),&system)==ODID_SUCCESS &&
-      encodeSelfIDMessage(reinterpret_cast<ODID_SelfID_encoded *>(data[4]),&self)==ODID_SUCCESS;
+    if (encodeSystemMessage(reinterpret_cast<ODID_System_encoded *>(data[2]),&system)!=ODID_SUCCESS ||
+        encodeSelfIDMessage(reinterpret_cast<ODID_SelfID_encoded *>(data[4]),&self)!=ODID_SUCCESS) return false;
+    if (std == TxStandard::Gb42590) {
+      for (size_t i = 0; i < Count; ++i) data[i][0] = uint8_t((data[i][0] & 0xF0u) | 0x01u);
+    }
+    gbLen = buildGb46750Payload(d.flight, system.OperatorLatitude, system.OperatorLongitude,
+                                system.OperatorAltitudeGeo, takeoff, d.model, time, gbData, sizeof(gbData));
+    if ((std == TxStandard::Gb46750 || std == TxStandard::Dual) && !gbLen) return false;
+    return true;
   }
-  void pack(uint8_t *out) const {out[0]=0xF2;out[1]=25;out[2]=Count;memcpy(out+3,data,sizeof(data));}
+  void pack(uint8_t *out) const {
+    out[0] = (std == TxStandard::Gb42590) ? 0xF1u : 0xF2u;
+    out[1] = 25; out[2] = Count; memcpy(out+3,data,sizeof(data));
+  }
   void ble(uint8_t *out,uint8_t counter) const {
     const uint8_t prefix[]={uint8_t(AdSize-1),0x16,0xFA,0xFF,0x0D};
     memcpy(out,prefix,5);out[5]=counter;pack(out+6);
+  }
+  size_t blePayload(uint8_t *out, uint8_t counter) const {
+    size_t pos = 0;
+    if (std != TxStandard::Gb46750) {
+      ble(out, counter);
+      pos += AdSize;
+    }
+    if ((std == TxStandard::Gb46750 || std == TxStandard::Dual) && gbLen) {
+      out[pos++] = uint8_t(5 + gbLen);
+      out[pos++] = 0x16; out[pos++] = 0xFA; out[pos++] = 0xFF; out[pos++] = 0x0D;
+      out[pos++] = counter;
+      memcpy(out + pos, gbData, gbLen);
+      pos += gbLen;
+    }
+    return pos;
   }
   void wifi(uint8_t *out,uint8_t counter) const {
     const uint8_t prefix[]={0xDD,uint8_t(IeSize-2),0xFA,0x0B,0xBC,0x0D};
     memcpy(out,prefix,6);out[6]=counter;pack(out+7);
   }
+  size_t wifiGb(uint8_t *out, uint8_t counter) const {
+    if (!gbLen) return 0;
+    out[0] = 0xDD; out[1] = uint8_t(5 + gbLen);
+    out[2] = 0xFA; out[3] = 0x0B; out[4] = 0xBC; out[5] = 0x0D; out[6] = counter;
+    memcpy(out + 7, gbData, gbLen);
+    return 7 + gbLen;
+  }
 };
 // Complete beacon without FCS. No authentication, data, or disconnection frames.
-inline size_t simulatedBeacon(uint8_t *out,size_t capacity,const SimDevice &d,const SimMessages &m,
-                              uint8_t counter,uint32_t elapsed,uint8_t channel=6) {
-  constexpr size_t size=36+2+13+3+3+6+SimMessages::IeSize;
-  if(!out || capacity<size || channel<1 || channel>13)return 0;
+inline size_t simulatedBeaconRawIe(uint8_t *out,size_t capacity,const uint8_t mac[6],
+                                   const uint8_t *ie,size_t ieLen,uint32_t elapsed,uint8_t channel=6) {
+  const size_t size = 36+2+13+3+3+6+ieLen;
+  if(!out || !ie || !ieLen || capacity<size || channel<1 || channel>13)return 0;
   memset(out,0,size);out[0]=0x80;memset(out+4,0xFF,6);
-  memcpy(out+10,d.wifiMac,6);memcpy(out+16,d.wifiMac,6);
+  memcpy(out+10,mac,6);memcpy(out+16,mac,6);
   uint64_t timestamp=uint64_t(elapsed)*1000;
   for(int i=0;i<8;++i)out[24+i]=uint8_t(timestamp>>(8*i));
   out[32]=0xE8;out[33]=0x03; // nominal beacon interval, 1000 TU
@@ -605,7 +642,17 @@ inline size_t simulatedBeacon(uint8_t *out,size_t capacity,const SimDevice &d,co
   out[p++]=1;out[p++]=1;out[p++]=0x82; // 1 Mbps basic rate
   out[p++]=3;out[p++]=1;out[p++]=channel;
   const uint8_t tim[]={5,4,0,1,0,0};memcpy(out+p,tim,sizeof(tim));p+=sizeof(tim);
-  m.wifi(out+p,counter);return p+SimMessages::IeSize;
+  memcpy(out+p,ie,ieLen);return p+ieLen;
+}
+inline size_t simulatedBeacon(uint8_t *out,size_t capacity,const SimDevice &d,const SimMessages &m,
+                              uint8_t counter,uint32_t elapsed,uint8_t channel=6) {
+  uint8_t ie[SimMessages::IeSize];m.wifi(ie,counter);
+  return simulatedBeaconRawIe(out,capacity,d.wifiMac,ie,SimMessages::IeSize,elapsed,channel);
+}
+inline size_t simulatedGbBeacon(uint8_t *out,size_t capacity,const SimDevice &d,const SimMessages &m,
+                                uint8_t counter,uint32_t elapsed,uint8_t channel=6) {
+  uint8_t ie[108];const size_t ieLen=m.wifiGb(ie,counter);
+  return simulatedBeaconRawIe(out,capacity,d.wifiMac,ie,ieLen,elapsed,channel);
 }
 struct SimCursor {
   uint16_t index=0;

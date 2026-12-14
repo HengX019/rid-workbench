@@ -1,11 +1,29 @@
 #pragma once
 #include "opendroneid.h"
+#include "opendroneidcn.h"
 #include <math.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 
 namespace lab {
+enum class TxStandard : uint8_t { Astm = 0, Gb42590 = 1, Gb46750 = 2, Dual = 3 };
+inline const char *txStandardName(TxStandard s) {
+  switch (s) {
+    case TxStandard::Astm:    return "astm";
+    case TxStandard::Gb42590: return "gb42590";
+    case TxStandard::Gb46750: return "gb46750";
+    case TxStandard::Dual:    return "dual";
+  }
+  return "astm";
+}
+inline bool parseTxStandard(const char *s, TxStandard &out) {
+  if (!s || !*s || !strcmp(s, "astm")) { out = TxStandard::Astm; return true; }
+  if (!strcmp(s, "gb42590")) { out = TxStandard::Gb42590; return true; }
+  if (!strcmp(s, "gb46750")) { out = TxStandard::Gb46750; return true; }
+  if (!strcmp(s, "dual"))    { out = TxStandard::Dual;    return true; }
+  return false;
+}
 // Keep the v2 layout intact so upgrading does not discard saved identities or coordinates.
 struct ConfigV2 {
   uint32_t version = 2;
@@ -22,6 +40,7 @@ struct Config : ConfigV2 {
 struct TelemetryTime {
   float seconds = INV_TIMESTAMP;
   uint32_t since2019 = 0;
+  uint64_t unixMs = 0;
   bool valid() const { return isfinite(seconds) && seconds >= 0 && seconds < 3600 && since2019; }
 };
 // The browser supplies UTC even when offline. Never persist or substitute uptime for UTC.
@@ -41,6 +60,7 @@ struct BroadcastClock {
     // Quantize down before encoding so 3599.999 cannot round into the next hour.
     result.seconds = float((utc % 3600000ULL) / 100) / 10.0f;
     result.since2019 = uint32_t(utc / 1000 - 1546300800ULL);
+    result.unixMs = utc;
     return result;
   }
 };
@@ -116,9 +136,74 @@ inline void simulatedLocation(ODID_Location_data &loc, const Config &c, const Te
   loc.TimeStamp = time.valid() ? time.seconds : INV_TIMESTAMP;
   loc.TSAccuracy = time.valid() ? ODID_TIME_ACC_0_1_SECOND : ODID_TIME_ACC_UNKNOWN;
 }
+inline void extractUinTail8(const char *opId, char out[9]) {
+  memset(out, 0, 9);
+  if (!opId) return;
+  char clean[21]{};
+  size_t n = 0;
+  for (size_t i = 0; opId[i] && n < 20; ++i) {
+    const char c = opId[i];
+    if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+      clean[n++] = (c >= 'a' && c <= 'z') ? char(c - 32) : c;
+  }
+  if (!n) return;
+  const size_t start = n > 8 ? n - 8 : 0;
+  memcpy(out, clean + start, n - start);
+  out[n - start] = 0;
+}
+inline DroneClass_t classifyModelForGb(const char *model) {
+  if (!model || !*model) return DRONE_CLASS_LIGHT;
+  if (!strncmp(model, "neo", 3) || !strncmp(model, "flip", 4) || !strncmp(model, "mini", 4))
+    return DRONE_CLASS_MICRO;
+  if (!strncmp(model, "matrice", 7) || !strncmp(model, "inspire", 7))
+    return DRONE_CLASS_SMALL;
+  return DRONE_CLASS_LIGHT;
+}
+inline size_t buildGb46750Payload(const Config &c, double gcsLat, double gcsLon, float gcsAlt,
+                                  bool takeoffPos, const char *model, const TelemetryTime &time,
+                                  uint8_t *out, size_t cap) {
+  DroneRIDData_t gb{};
+  size_t snLen = strnlen(c.uasId, 20);
+  for (size_t i = 0; i < snLen; ++i) {
+    uint8_t ch = uint8_t(c.uasId[i]);
+    gb.sn[i] = (ch >= 0x20 && ch <= 0x7E) ? char(ch) : 'X';
+  }
+  gb.sn[snLen] = 0;
+  extractUinTail8(c.operatorId, gb.uin);
+  gb.has_op_category = true;
+  gb.op_category = OP_CATEGORY_OPEN;
+  gb.drone_class = classifyModelForGb(model);
+  gb.gcs_pos_type = takeoffPos ? POS_TYPE_TAKEOFF : POS_TYPE_GCS;
+  gb.gcs_lat = gcsLat;
+  gb.gcs_lon = gcsLon;
+  gb.gcs_alt = gcsAlt;
+  gb.drone_lat = c.lat;
+  gb.drone_lon = c.lon;
+  gb.drone_alt = c.altitude;
+  gb.track_angle = c.heading >= 360.0f ? 0.0f : c.heading;
+  gb.ground_speed = c.speed;
+  gb.has_rel_alt = true;
+  gb.rel_alt = c.height;
+  gb.has_v_speed = true;
+  gb.vertical_speed = c.verticalSpeed;
+  gb.has_pressure_alt = false;
+  gb.pressure_alt = c.altitude;
+  gb.op_status = (c.height == 0 && c.verticalSpeed == 0) ? OP_STATUS_GROUND : OP_STATUS_AIR;
+  gb.coord_system = COORD_CGCS2000;
+  gb.horizontal_accuracy = (c.lat != 0 || c.lon != 0) ? 10 : 0;
+  gb.vertical_accuracy = 5;
+  gb.speed_accuracy = 3;
+  gb.timestamp_ms = time.valid() ? time.unixMs : 0;
+  gb.timestamp_accuracy = time.valid() ? 1 : 0;
+  size_t len = 0;
+  if (CN46750_RID_Encode(&gb, out, cap, &len) != RID_OK) return 0;
+  return len;
+}
 struct Messages {
   uint8_t data[4][25]{};
-  bool build(const Config &c, const TelemetryTime &time = {}) {
+  uint8_t gbData[96]{};
+  size_t gbLen = 0;
+  bool build(const Config &c, const TelemetryTime &time = {}, TxStandard std = TxStandard::Astm) {
     if (!valid(c)) return false;
     ODID_BasicID_data basic; odid_initBasicIDData(&basic);
     basic.UAType = ODID_UATYPE_HELICOPTER_OR_MULTIROTOR;
@@ -132,21 +217,52 @@ struct Messages {
     system.Timestamp = time.valid() ? time.since2019 : 0;
     ODID_OperatorID_data op; odid_initOperatorIDData(&op);
     memcpy(op.OperatorId, c.operatorId, sizeof(op.OperatorId));
-    return encodeBasicIDMessage(reinterpret_cast<ODID_BasicID_encoded *>(data[0]), &basic) == ODID_SUCCESS &&
+    bool ok = encodeBasicIDMessage(reinterpret_cast<ODID_BasicID_encoded *>(data[0]), &basic) == ODID_SUCCESS &&
       encodeLocationMessage(reinterpret_cast<ODID_Location_encoded *>(data[1]), &loc) == ODID_SUCCESS &&
       encodeSystemMessage(reinterpret_cast<ODID_System_encoded *>(data[2]), &system) == ODID_SUCCESS &&
       encodeOperatorIDMessage(reinterpret_cast<ODID_OperatorID_encoded *>(data[3]), &op) == ODID_SUCCESS;
+    if (!ok) return false;
+    if (std == TxStandard::Gb42590) {
+      for (size_t i = 0; i < 4; ++i) data[i][0] = uint8_t((data[i][0] & 0xF0u) | 0x01u);
+    }
+    gbLen = buildGb46750Payload(c, c.opLat, c.opLon, c.opAltitude, false, nullptr, time, gbData, sizeof(gbData));
+    if ((std == TxStandard::Gb46750 || std == TxStandard::Dual) && !gbLen) return false;
+    return true;
   }
   void ble(uint8_t *out, uint8_t phase, uint8_t counter) const {
     const uint8_t prefix[] = {30, 0x16, 0xFA, 0xFF, 0x0D};
     memcpy(out, prefix, 5); out[5] = counter;
     memcpy(out + 6, data[phase % 4], 25);
   }
-  void wifi(uint8_t *out, uint8_t counter) const {
+  size_t bleExt(uint8_t *out, uint8_t counter, TxStandard std) const {
+    size_t pos = 0;
+    if (std != TxStandard::Gb46750) {
+      const uint8_t pVer = (std == TxStandard::Gb42590) ? 0xF1u : 0xF2u;
+      const uint8_t adLen = uint8_t(4 + 1 + 3 + 100);
+      out[pos++] = adLen; out[pos++] = 0x16; out[pos++] = 0xFA; out[pos++] = 0xFF; out[pos++] = 0x0D;
+      out[pos++] = counter; out[pos++] = pVer; out[pos++] = 25; out[pos++] = 4;
+      memcpy(out + pos, data, 100); pos += 100;
+    }
+    if ((std == TxStandard::Gb46750 || std == TxStandard::Dual) && gbLen) {
+      out[pos++] = uint8_t(4 + 1 + gbLen); out[pos++] = 0x16; out[pos++] = 0xFA; out[pos++] = 0xFF; out[pos++] = 0x0D;
+      out[pos++] = counter;
+      memcpy(out + pos, gbData, gbLen); pos += gbLen;
+    }
+    return pos;
+  }
+  void wifi(uint8_t *out, uint8_t counter, TxStandard std = TxStandard::Astm) const {
+    const uint8_t pVer = (std == TxStandard::Gb42590) ? 0xF1u : 0xF2u;
     const uint8_t prefix[] = {0xDD, 108, 0xFA, 0x0B, 0xBC, 0x0D};
     memcpy(out, prefix, 6); out[6] = counter;
-    out[7] = 0xF2; out[8] = 25; out[9] = 4;
+    out[7] = pVer; out[8] = 25; out[9] = 4;
     memcpy(out + 10, data, 100);
+  }
+  size_t wifiGb(uint8_t *out, uint8_t counter) const {
+    if (!gbLen) return 0;
+    out[0] = 0xDD; out[1] = uint8_t(5 + gbLen);
+    out[2] = 0xFA; out[3] = 0x0B; out[4] = 0xBC; out[5] = 0x0D; out[6] = counter;
+    memcpy(out + 7, gbData, gbLen);
+    return 7 + gbLen;
   }
 };
 } // namespace lab
